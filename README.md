@@ -1,0 +1,130 @@
+# PDFMaster
+
+**Built with Muhammad Zaid** · [Portfolio](http://muhammadzaidportfolio.netlify.app/)
+
+Enterprise-grade, browser-based PDF editor inspired by Adobe Acrobat.  
+Current stage: **Day 8 Async Processing** (FastAPI backend + React/TypeScript/Vite shell + Celery page-operation worker). Authentication, database persistence, OCR, compression, redaction, and signing are **not implemented yet**.
+
+## Documentation
+
+Read the approved planning documents before adding features:
+
+- [PRD](docs/PRD.md) — Product scope, personas, user stories, release tiers (`R1` / `R2` / `R3`)
+- [SRS](docs/SRS.md) — Functional/non-functional/security requirements, canonical `CNU` coordinate system, risks, test cases
+- [Architecture](docs/ARCHITECTURE.md) — Modular monolith design, ADRs, data flows, DB entities, REST API plan
+- [Tech Stack](docs/TECH_STACK.md) — Approved technologies, compatibility matrix, licensing notes
+- [Roadmap](docs/ROADMAP.md) — Phased milestones, dependencies, release gates
+- [Architecture Review](docs/ARCHITECTURE_REVIEW.md) — Principal architect consistency review
+
+## Repository Layout
+
+```text
+PDFMaster/
+├── backend/       # FastAPI API, Celery worker, PDF engine, local repositories
+├── frontend/      # React + TypeScript + Vite SPA
+└── docs/          # Planning & architecture documentation
+```
+
+Frontend and backend remain separate applications communicating over HTTP/JSON (`/api/v1`).
+
+## Quick Start (Windows PowerShell)
+
+### 1. Backend (`FastAPI`)
+
+```powershell
+cd D:\PDFMaster\backend
+Copy-Item .env.example .env
+.\venv\Scripts\python.exe -m pip install -r requirements.txt
+.\venv\Scripts\python.exe -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+- Health check: `http://127.0.0.1:8000/api/v1/health`
+- Interactive OpenAPI docs (non-production): `http://127.0.0.1:8000/docs`
+
+### 1b. Background worker (`Redis` + `Celery`)
+
+Page reorder/rotate/delete/duplicate jobs are dispatched to Redis and executed by a Celery worker. Start Redis locally, then run:
+
+```powershell
+cd D:\PDFMaster\backend
+.\venv\Scripts\celery.exe -A app.workers.celery_app:celery_app worker --loglevel=info --queues=pdf_ops
+```
+
+**Git Bash / MINGW64:** use forward slashes. Backslashes are escape characters in bash, so `.\venv\Scripts\celery.exe` becomes `.venvScriptscelery.exe`.
+
+```bash
+cd /d/PDFMaster/backend
+./venv/Scripts/celery.exe -A app.workers.celery_app:celery_app worker --loglevel=info --queues=pdf_ops
+```
+
+Or activate the virtual environment first:
+
+```bash
+cd /d/PDFMaster/backend
+source venv/Scripts/activate
+celery -A app.workers.celery_app:celery_app worker --loglevel=info --queues=pdf_ops
+```
+
+If `celery` is still not found, run it as a module:
+
+```bash
+python -m celery -A app.workers.celery_app:celery_app worker --loglevel=info --queues=pdf_ops
+```
+
+Check Redis before starting the worker:
+
+```bash
+redis-cli ping
+```
+
+Expected output: `PONG`.
+
+The worker applies the page plan with `pypdf` and writes a new immutable version under `storage/versions`. The original upload is never overwritten. `GET /api/v1/documents/{id}/content` streams the latest committed version.
+
+Async endpoints:
+
+- `POST /api/v1/documents/{id}/page-ops` — accepts a plan and returns a `202` job id (send a unique `Idempotency-Key`).
+- `GET /api/v1/jobs/{job_id}` — polls status, progress, safe error codes, and commit metadata.
+- `POST /api/v1/jobs/{job_id}/cancel` — cancels a queued job or requests cooperative cancellation of a running job.
+
+A `503 JOB_DISPATCH_FAILED` is returned honestly when Redis is unavailable; the local page plan is not lost.
+
+Run backend tests:
+
+```powershell
+cd D:\PDFMaster\backend
+.\venv\Scripts\python.exe -m pytest -v
+```
+
+### 2. Frontend (`React + TypeScript + Vite`)
+
+> **Windows note:** If PowerShell blocks `npm` scripts (`npm.ps1`), use `npm.cmd`.
+
+```powershell
+cd D:\PDFMaster\frontend
+Copy-Item .env.example .env.local
+npm.cmd install
+npm.cmd run dev
+```
+
+- App URL: `http://127.0.0.1:5173`
+
+Run typecheck and production build:
+
+```powershell
+cd D:\PDFMaster\frontend
+npm.cmd run typecheck
+npm.cmd run build
+```
+
+## Development & Security Standards
+
+- Never commit `.env`, `.env.local`, certificates (`.p12`/`.pfx`), keys, or real user PDFs.
+- Only commit `.env.example` templates with safe non-secret defaults.
+- Frontend variables must use the `VITE_` prefix; never place server secrets in frontend env files.
+- Backend errors follow the standard JSON envelope (`{ "error": { "code", "message", "request_id" } }`) without exposing stack traces.
+- Keep PDF processing, database, and worker code cleanly separated inside `app/` as later milestones begin.
+
+## License
+
+Released under the [MIT License](LICENSE). Copyright (c) 2026 Muhammad Zaid.
