@@ -62,6 +62,16 @@ export function PencilIcon(props: IconProps) {
   );
 }
 
+export function TypeIcon(props: IconProps) {
+  return (
+    <svg {...baseProps(props)}>
+      <path d="M4 6V4h16v2" />
+      <path d="M12 4v16" />
+      <path d="M9 20h6" />
+    </svg>
+  );
+}
+
 export function UsersIcon(props: IconProps) {
   return (
     <svg {...baseProps(props)}>

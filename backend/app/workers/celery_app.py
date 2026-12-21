@@ -22,6 +22,7 @@ celery_app.conf.update(
     task_default_queue=settings.celery_queue_pdf_ops,
     task_routes={
         "pdfmaster.process_page_ops": {"queue": settings.celery_queue_pdf_ops},
+        "pdfmaster.process_text_edits": {"queue": settings.celery_queue_pdf_ops},
     },
     task_acks_late=settings.celery_task_acks_late,
     task_reject_on_worker_lost=settings.celery_task_reject_on_worker_lost,

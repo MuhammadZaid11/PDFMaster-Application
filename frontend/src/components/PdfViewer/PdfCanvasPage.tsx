@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { PDFDocumentProxy, PDFPageProxy, RenderTask } from 'pdfjs-dist/types/src/display/api';
 
 interface PdfCanvasPageProps {
@@ -9,6 +9,8 @@ interface PdfCanvasPageProps {
   containerWidth: number;
   onEffectiveScaleChange: (scale: number) => void;
   onRenderError: (message: string) => void;
+  /** Optional absolutely-positioned overlay, sized to the rendered canvas. */
+  children?: ReactNode;
 }
 
 const MIN_FIT_SCALE = 0.25;
@@ -28,6 +30,7 @@ export function PdfCanvasPage({
   containerWidth,
   onEffectiveScaleChange,
   onRenderError,
+  children,
 }: PdfCanvasPageProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const renderTaskRef = useRef<RenderTask | null>(null);
@@ -120,16 +123,19 @@ export function PdfCanvasPage({
 
   return (
     <div className="pdf-canvas-wrap">
-      {rendering && (
-        <div className="pdf-page-overlay" role="status" aria-live="polite">
-          Rendering page {pageNumber}…
-        </div>
-      )}
-      <canvas
-        ref={canvasRef}
-        className="pdf-canvas"
-        aria-label={`PDF page ${pageNumber}`}
-      />
+      <div className="pdf-canvas-frame">
+        <canvas
+          ref={canvasRef}
+          className="pdf-canvas"
+          aria-label={`PDF page ${pageNumber}`}
+        />
+        {rendering && (
+          <div className="pdf-page-overlay" role="status" aria-live="polite">
+            Rendering page {pageNumber}…
+          </div>
+        )}
+        {children}
+      </div>
     </div>
   );
 }

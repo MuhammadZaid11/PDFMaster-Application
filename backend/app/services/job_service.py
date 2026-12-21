@@ -1,4 +1,4 @@
-"""Async job orchestration for page operations (MOD-07, API-031/API-035).
+"""Async job orchestration for PDF mutations (MOD-07, API-031/API-035).
 
 The API validates and enqueues; Celery workers do the heavy PDF work. The
 source upload is never overwritten: successful jobs commit a new immutable
@@ -7,7 +7,7 @@ version and the stable document UUID then resolves to that version.
 
 import logging
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Protocol
 from uuid import UUID, uuid4
@@ -19,6 +19,7 @@ from app.core.errors import AppError
 from app.repositories.documents import (
     CorruptedMetadataError,
     DocumentMetadataRepository,
+    DocumentRecord,
 )
 from app.repositories.jobs import JobRecord, JobRepository
 from app.repositories.versions import (
@@ -29,9 +30,11 @@ from app.repositories.versions import (
 from app.services.pdf_engine import (
     PdfEngineError,
     apply_page_operations,
+    inspect_pdf,
     read_page_count,
     validate_page_operations,
 )
+from app.services.pdf_text_engine import apply_text_operations, validate_text_operations
 from app.services.storage import (
     CorruptedStoredFileError,
     EmptyUploadError,
@@ -47,6 +50,37 @@ logger = logging.getLogger(__name__)
 
 TERMINAL_JOB_STATUSES = frozenset({"succeeded", "failed", "cancelled"})
 
+JOB_TYPE_PAGE_OP = "page_op"
+JOB_TYPE_TEXT_EDIT = "text_replace"
+TASK_BY_JOB_TYPE = {
+    JOB_TYPE_PAGE_OP: "pdfmaster.process_page_ops",
+    JOB_TYPE_TEXT_EDIT: "pdfmaster.process_text_edits",
+}
+JOB_FAILURE_CODE_BY_TYPE = {
+    JOB_TYPE_PAGE_OP: "PAGE_OP_FAILED",
+    JOB_TYPE_TEXT_EDIT: "TEXT_EDIT_FAILED",
+}
+
+
+@dataclass(frozen=True)
+class _Baseline:
+    """Trusted source bytes and version identity shared by API and worker stages."""
+
+    document: DocumentRecord
+    latest: DocumentVersionRecord | None
+    source_bytes: bytes
+    version_id: str
+
+
+@dataclass(frozen=True)
+class _AppliedMutation:
+    """Fresh PDF bytes plus safe result metadata from an engine adapter."""
+
+    output_bytes: bytes
+    page_count: int
+    applied_operations: int
+    result_extras: dict[str, Any]
+
 
 def utc_now_iso() -> str:
     """Return a timezone-aware UTC timestamp as ISO-8601 text."""
@@ -54,9 +88,9 @@ def utc_now_iso() -> str:
 
 
 class JobDispatcher(Protocol):
-    """Callable that hands a queued job to Celery."""
+    """Callable that hands a queued job to the correct Celery task."""
 
-    def __call__(self, job_id: str, *, queue_name: str) -> str:
+    def __call__(self, job_id: str, *, queue_name: str, task_name: str) -> str:
         """Return the broker task id."""
         ...
 
@@ -80,17 +114,27 @@ def _ensure_broker_reachable() -> None:
         client.close()
 
 
-def dispatch_page_op_job(job_id: str, *, queue_name: str) -> str:
-    """Send a page-op job to the Celery pdf_ops queue (real broker required)."""
+def dispatch_job(job_id: str, *, queue_name: str, task_name: str) -> str:
+    """Send a queued job to its Celery task (real broker required)."""
     from app.workers.celery_app import celery_app
 
     _ensure_broker_reachable()
     result = celery_app.send_task(
-        "pdfmaster.process_page_ops",
+        task_name,
         kwargs={"job_id": job_id},
         queue=queue_name,
     )
     return str(result.id)
+
+
+def dispatch_page_op_job(
+    job_id: str,
+    *,
+    queue_name: str,
+    task_name: str = TASK_BY_JOB_TYPE[JOB_TYPE_PAGE_OP],
+) -> str:
+    """Backward-compatible page-op dispatcher."""
+    return dispatch_job(job_id, queue_name=queue_name, task_name=task_name)
 
 
 class JobService:
@@ -105,7 +149,7 @@ class JobService:
         version_repository: DocumentVersionRepository,
         source_storage: StorageBackend,
         version_storage: StorageBackend,
-        dispatcher: JobDispatcher = dispatch_page_op_job,
+        dispatcher: JobDispatcher = dispatch_job,
     ) -> None:
         self._settings = settings
         self._documents = document_repository
@@ -127,75 +171,76 @@ class JobService:
         request_id: str | None = None,
     ) -> JobRecord:
         """Validate a page plan, persist a queued job, and dispatch it to Celery."""
-        clean_id = self._require_uuid(document_id, code="INVALID_DOCUMENT_ID")
+        return self._enqueue_mutation(
+            document_id,
+            job_type=JOB_TYPE_PAGE_OP,
+            operations=operations,
+            expected_base_version_id=expected_base_version_id,
+            idempotency_key=idempotency_key,
+            request_id=request_id,
+        )
 
-        try:
-            document = self._documents.get_by_id(clean_id)
-        except CorruptedMetadataError as exc:
-            raise AppError(
-                code="CORRUPTED_DOCUMENT_FILE",
-                message="The requested document could not be read safely.",
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            ) from exc
-        if document is None or document.deleted_at:
-            raise AppError(
-                code="DOCUMENT_NOT_FOUND",
-                message="Document not found.",
-                status_code=status.HTTP_404_NOT_FOUND,
-            )
+    def enqueue_text_edits(
+        self,
+        document_id: str,
+        *,
+        operations: Any,
+        expected_base_version_id: str | None = None,
+        idempotency_key: str | None = None,
+        request_id: str | None = None,
+    ) -> JobRecord:
+        """Validate an overlay text plan, persist a queued job, and dispatch it."""
+        return self._enqueue_mutation(
+            document_id,
+            job_type=JOB_TYPE_TEXT_EDIT,
+            operations=operations,
+            expected_base_version_id=expected_base_version_id,
+            idempotency_key=idempotency_key,
+            request_id=request_id,
+        )
+
+    def _enqueue_mutation(
+        self,
+        document_id: str,
+        *,
+        job_type: str,
+        operations: Any,
+        expected_base_version_id: str | None,
+        idempotency_key: str | None,
+        request_id: str | None,
+    ) -> JobRecord:
+        """Shared enqueue flow for every immutable PDF mutation."""
+        clean_id = self._require_uuid(document_id, code="INVALID_DOCUMENT_ID")
 
         if idempotency_key:
             existing = self._jobs.find_by_idempotency_key(idempotency_key)
             if existing is not None:
-                if existing.document_id != clean_id:
+                if existing.document_id != clean_id or existing.job_type != job_type:
                     raise AppError(
                         code="IDEMPOTENCY_KEY_REUSE",
-                        message="This idempotency key belongs to a different document.",
+                        message="This idempotency key belongs to another job or document.",
                         status_code=status.HTTP_409_CONFLICT,
                     )
                 return existing
 
-        active = self._jobs.find_active_for_document(clean_id, job_type="page_op")
+        active = self._jobs.find_active_for_document(clean_id)
         if active is not None:
             raise AppError(
                 code="ACTIVE_JOB_EXISTS",
-                message="Another page operation is already running for this document.",
+                message="Another PDF edit is already running for this document.",
                 status_code=status.HTTP_409_CONFLICT,
             )
 
-        latest = self._get_latest_version(clean_id)
-        baseline_id = latest.version_id if latest else clean_id
-        if expected_base_version_id and str(expected_base_version_id) != baseline_id:
-            raise AppError(
-                code="VERSION_CONFLICT",
-                message="The document changed since this page plan was created. Reload and retry.",
-                status_code=status.HTTP_409_CONFLICT,
-            )
-
-        source_bytes = self._read_pdf_bytes(
-            self._version_storage if latest else self._source_storage,
-            latest.storage_key if latest else document.storage_key,
-            latest.file_size if latest else document.file_size,
+        baseline = self._load_baseline(clean_id, expected_base_version_id)
+        validated_operations = self._validate_operations(
+            job_type,
+            operations,
+            baseline.source_bytes,
         )
-        try:
-            validated_operations = [
-                dict(item)
-                for item in validate_page_operations(
-                    operations,
-                    read_page_count(source_bytes),
-                    self._settings.max_job_pages,
-                )
-            ]
-        except PdfEngineError as exc:
-            raise AppError(
-                code=exc.code,
-                message=exc.message,
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            ) from exc
 
         job = JobRecord.create(
             document_id=clean_id,
-            job_type="page_op",
+            job_type=job_type,
             queue_name=self._settings.celery_queue_pdf_ops,
             params_json={
                 "operations": validated_operations,
@@ -209,9 +254,13 @@ class JobService:
         self._jobs.save(job)
 
         try:
-            task_id = self._dispatcher(job.job_id, queue_name=job.queue_name)
+            task_id = self._dispatcher(
+                job.job_id,
+                queue_name=job.queue_name,
+                task_name=TASK_BY_JOB_TYPE[job_type],
+            )
         except Exception as exc:  # noqa: BLE001 - broker failures must be honest
-            logger.error("Failed to dispatch page-op job %s: %s", job.job_id, type(exc).__name__)
+            logger.error("Failed to dispatch %s job %s: %s", job_type, job.job_id, type(exc).__name__)
             failed = replace(
                 job,
                 status="failed",
@@ -232,6 +281,89 @@ class JobService:
         dispatched = replace(current, celery_task_id=task_id)
         self._jobs.save(dispatched)
         return dispatched
+
+    def _load_baseline(
+        self,
+        document_id: str,
+        expected_base_version_id: str | None,
+    ) -> _Baseline:
+        """Resolve and validate the immutable source version used as an edit base."""
+        try:
+            document = self._documents.get_by_id(document_id)
+        except CorruptedMetadataError as exc:
+            raise AppError(
+                code="CORRUPTED_DOCUMENT_FILE",
+                message="The requested document could not be read safely.",
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            ) from exc
+        if document is None or document.deleted_at:
+            raise AppError(
+                code="DOCUMENT_NOT_FOUND",
+                message="Document not found.",
+                status_code=status.HTTP_404_NOT_FOUND,
+            )
+
+        latest = self._get_latest_version(document_id)
+        baseline_id = latest.version_id if latest else document_id
+        if expected_base_version_id and str(expected_base_version_id) != baseline_id:
+            raise AppError(
+                code="VERSION_CONFLICT",
+                message="The document changed since this edit was prepared. Reload and retry.",
+                status_code=status.HTTP_409_CONFLICT,
+            )
+
+        source_bytes = self._read_pdf_bytes(
+            self._version_storage if latest else self._source_storage,
+            latest.storage_key if latest else document.storage_key,
+            latest.file_size if latest else document.file_size,
+        )
+        return _Baseline(
+            document=document,
+            latest=latest,
+            source_bytes=source_bytes,
+            version_id=baseline_id,
+        )
+
+    @staticmethod
+    def _validation_error(exc: PdfEngineError) -> AppError:
+        return AppError(
+            code=exc.code,
+            message=exc.message,
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        )
+
+    def _validate_operations(
+        self,
+        job_type: str,
+        operations: Any,
+        source_bytes: bytes,
+    ) -> list[dict[str, Any]]:
+        """Validate a submitted plan against the real source PDF before enqueue."""
+        try:
+            page_count = read_page_count(source_bytes)
+            if job_type == JOB_TYPE_PAGE_OP:
+                items: list[dict[str, Any]] = [
+                    dict(item)
+                    for item in validate_page_operations(
+                        operations,
+                        page_count,
+                        self._settings.max_job_pages,
+                    )
+                ]
+            elif job_type == JOB_TYPE_TEXT_EDIT:
+                items = [
+                    dict(item)
+                    for item in validate_text_operations(operations, page_count=page_count)
+                ]
+            else:
+                raise AppError(
+                    code="UNSUPPORTED_JOB_TYPE",
+                    message="This PDF edit type is not supported.",
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                )
+        except PdfEngineError as exc:
+            raise self._validation_error(exc) from exc
+        return items
 
     def get_job(self, job_id: str) -> JobRecord:
         """Return a job by UUID for status polling."""
@@ -275,13 +407,47 @@ class JobService:
         worker_id: str | None = None,
         heartbeat: Callable[[JobRecord], None] | None = None,
     ) -> dict[str, Any]:
-        """Execute a queued page-op job and commit a new immutable version."""
+        """Execute a queued page-operation job and commit a new version."""
+        return self._process_mutation(
+            job_id,
+            job_type=JOB_TYPE_PAGE_OP,
+            worker_id=worker_id,
+            heartbeat=heartbeat,
+        )
+
+    def process_text_edits(
+        self,
+        job_id: str,
+        *,
+        worker_id: str | None = None,
+        heartbeat: Callable[[JobRecord], None] | None = None,
+    ) -> dict[str, Any]:
+        """Execute a queued overlay text-edit job and commit a new version."""
+        return self._process_mutation(
+            job_id,
+            job_type=JOB_TYPE_TEXT_EDIT,
+            worker_id=worker_id,
+            heartbeat=heartbeat,
+        )
+
+    def _process_mutation(
+        self,
+        job_id: str,
+        *,
+        job_type: str,
+        worker_id: str | None,
+        heartbeat: Callable[[JobRecord], None] | None,
+    ) -> dict[str, Any]:
+        """Shared worker flow for every immutable PDF mutation."""
         clean_id = self._require_uuid(job_id, code="INVALID_JOB_ID")
         job = self._jobs.get_by_id(clean_id)
         if job is None:
             logger.error("Worker received unknown job_id=%s", clean_id)
             return {"status": "skipped", "reason": "JOB_NOT_FOUND"}
 
+        if job.job_type != job_type:
+            logger.error("Worker task %s received job type %s", job_type, job.job_type)
+            return {"status": "skipped", "reason": "JOB_TYPE_MISMATCH"}
         if job.status in TERMINAL_JOB_STATUSES:
             return {"status": "skipped", "reason": job.status}
         if job.status != "queued":
@@ -301,31 +467,17 @@ class JobService:
         output_key: str | None = None
         try:
             self._ensure_not_cancelled(claimed.job_id)
-            document = self._documents.get_by_id(claimed.document_id)
-            if document is None or document.deleted_at:
-                return self._mark_failed(claimed, "DOCUMENT_NOT_FOUND", "Document no longer exists.")
-
-            latest = self._get_latest_version(claimed.document_id)
-            expected = claimed.params_json.get("expected_base_version_id")
-            baseline_id = latest.version_id if latest else claimed.document_id
-            if expected and str(expected) != baseline_id:
-                return self._mark_failed(
-                    claimed,
-                    "VERSION_CONFLICT",
-                    "The document changed before this job could run.",
-                )
-
-            source_storage = self._version_storage if latest else self._source_storage
-            source_key = latest.storage_key if latest else document.storage_key
-            source_size = latest.file_size if latest else document.file_size
-            source_bytes = self._read_pdf_bytes(source_storage, source_key, source_size)
+            baseline = self._load_baseline(
+                claimed.document_id,
+                claimed.params_json.get("expected_base_version_id"),
+            )
             self._beat(claimed, heartbeat)
 
             self._ensure_not_cancelled(claimed.job_id)
-            result = apply_page_operations(
-                source_bytes,
+            result = self._apply_mutation(
+                job_type,
+                baseline.source_bytes,
                 claimed.params_json.get("operations"),
-                max_pages=self._settings.max_job_pages,
             )
             self._beat(claimed, heartbeat)
 
@@ -338,31 +490,31 @@ class JobService:
             )
             output_key = stored.storage_key
 
-            version_number = latest.version_number + 1 if latest else 1
+            version_number = baseline.latest.version_number + 1 if baseline.latest else 1
             version = DocumentVersionRecord.create(
                 document_id=claimed.document_id,
                 version_id=version_id,
                 version_number=version_number,
-                parent_version_id=latest.version_id if latest else None,
+                parent_version_id=baseline.latest.version_id if baseline.latest else None,
                 storage_key=stored.storage_key,
                 file_size=stored.file_size,
                 sha256_checksum=stored.sha256_checksum,
                 page_count=result.page_count,
-                creation_reason="page_op",
+                creation_reason=job_type,
                 created_at=utc_now_iso(),
             )
             self._versions.save(version)
             output_key = None  # ownership transferred to the committed version record
 
-            payload = {
+            payload: dict[str, Any] = {
                 "document_id": claimed.document_id,
                 "job_id": claimed.job_id,
                 "version_id": version.version_id,
                 "version_number": version.version_number,
                 "parent_version_id": version.parent_version_id,
                 "page_count": version.page_count,
-                "is_likely_scanned": result.is_likely_scanned,
-                "scanned_page_count": result.scanned_page_count,
+                "applied_operations": result.applied_operations,
+                **result.result_extras,
             }
             succeeded = replace(
                 claimed,
@@ -374,7 +526,8 @@ class JobService:
             )
             self._jobs.save(succeeded)
             logger.info(
-                "Page-op job %s committed version %s for document %s",
+                "%s job %s committed version %s for document %s",
+                job_type,
                 claimed.job_id,
                 version.version_id,
                 claimed.document_id,
@@ -398,25 +551,25 @@ class JobService:
             EmptyUploadError,
             InvalidPdfSignatureError,
             FileTooLargeError,
-        ) as exc:
+        ):
             return self._mark_failed(
                 claimed,
                 "STORAGE_ERROR",
                 "A stored PDF could not be read or written safely.",
             )
         except OSError as exc:
-            logger.exception("Storage failure in page-op job %s: %s", claimed.job_id, exc)
+            logger.exception("Storage failure in %s job %s: %s", job_type, claimed.job_id, exc)
             return self._mark_failed(
                 claimed,
                 "STORAGE_ERROR",
-                "A storage error prevented the page changes from being saved.",
+                "A storage error prevented the PDF edit from being saved.",
             )
         except Exception as exc:  # noqa: BLE001 - never leak stack traces to job status
-            logger.exception("Unexpected failure in page-op job %s: %s", claimed.job_id, exc)
+            logger.exception("Unexpected failure in %s job %s: %s", job_type, claimed.job_id, exc)
             return self._mark_failed(
                 claimed,
-                "PAGE_OP_FAILED",
-                "The page changes could not be completed.",
+                JOB_FAILURE_CODE_BY_TYPE[job_type],
+                "The PDF edit could not be completed.",
             )
         finally:
             if output_key:
@@ -424,6 +577,53 @@ class JobService:
                     self._version_storage.delete_file(output_key)
                 except Exception:  # noqa: BLE001 - best-effort orphan cleanup
                     logger.warning("Could not clean orphaned version object %s", output_key)
+
+    def _apply_mutation(
+        self,
+        job_type: str,
+        source_bytes: bytes,
+        operations: Any,
+    ) -> _AppliedMutation:
+        """Run the matching engine adapter and normalize its safe result."""
+        if job_type == JOB_TYPE_PAGE_OP:
+            result = apply_page_operations(
+                source_bytes,
+                operations,
+                max_pages=self._settings.max_job_pages,
+            )
+            return _AppliedMutation(
+                output_bytes=result.output_bytes,
+                page_count=result.page_count,
+                applied_operations=result.applied_operations,
+                result_extras={
+                    "is_likely_scanned": result.is_likely_scanned,
+                    "scanned_page_count": result.scanned_page_count,
+                },
+            )
+
+        if job_type == JOB_TYPE_TEXT_EDIT:
+            result = apply_text_operations(
+                source_bytes,
+                operations,
+                max_pages=self._settings.max_job_pages,
+            )
+            inspection = inspect_pdf(result.output_bytes)
+            return _AppliedMutation(
+                output_bytes=result.output_bytes,
+                page_count=result.page_count,
+                applied_operations=result.applied_operations,
+                result_extras={
+                    "is_likely_scanned": inspection.is_likely_scanned,
+                    "scanned_page_count": inspection.scanned_page_count,
+                    "covered_regions": result.covered_regions,
+                },
+            )
+
+        raise AppError(
+            code="UNSUPPORTED_JOB_TYPE",
+            message="This PDF edit type is not supported.",
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        )
 
     # ------------------------------ Helpers ------------------------------
 
@@ -515,5 +715,5 @@ def create_job_service(
         ),
         source_storage=LocalStorageBackend(settings.upload_storage_dir),
         version_storage=LocalStorageBackend(settings.resolved_version_storage_dir),
-        dispatcher=dispatcher or dispatch_page_op_job,
+        dispatcher=dispatcher or dispatch_job,
     )

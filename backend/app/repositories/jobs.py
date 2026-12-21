@@ -113,8 +113,13 @@ class JobRepository(Protocol):
         """Return the job created for an idempotency key, if any."""
         ...
 
-    def find_active_for_document(self, document_id: str, *, job_type: str) -> JobRecord | None:
-        """Return an active mutating job for a document, if one exists."""
+    def find_active_for_document(
+        self,
+        document_id: str,
+        *,
+        job_type: str | None = None,
+    ) -> JobRecord | None:
+        """Return an active mutating job for a document, optionally filtered by type."""
         ...
 
 
@@ -235,14 +240,20 @@ class JsonFileJobRepository:
                 return record
         return None
 
-    def find_active_for_document(self, document_id: str, *, job_type: str) -> JobRecord | None:
+    def find_active_for_document(
+        self,
+        document_id: str,
+        *,
+        job_type: str | None = None,
+    ) -> JobRecord | None:
         wanted_id = str(UUID(document_id))
-        if job_type not in MUTATING_JOB_TYPES:
+        if job_type is not None and job_type not in MUTATING_JOB_TYPES:
             raise ValueError(f"Unsupported mutating job type: {job_type}")
+        wanted_types = {job_type} if job_type is not None else MUTATING_JOB_TYPES
         for record in self.list_all():
             if (
                 record.document_id == wanted_id
-                and record.job_type == job_type
+                and record.job_type in wanted_types
                 and record.status in ACTIVE_JOB_STATUSES
             ):
                 return record

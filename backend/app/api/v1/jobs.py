@@ -15,6 +15,8 @@ from app.schemas.jobs import (
     JobStatusResponse,
     PageOperationsAccepted,
     PageOperationsRequest,
+    TextEditsAccepted,
+    TextEditsRequest,
 )
 from app.services.job_service import JobService
 
@@ -55,6 +57,48 @@ def submit_page_operations(
         request_id=getattr(request.state, "request_id", None),
     )
     return PageOperationsAccepted(
+        document_id=job.document_id,
+        job_id=job.job_id,
+        status=job.status,
+        queue_name=job.queue_name,
+        created_at=job.created_at,
+    )
+
+
+@router.post(
+    "/documents/{document_id}/text-edit",
+    response_model=TextEditsAccepted,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Queue overlay text edits as an async job",
+    description=(
+        "Validates an overlay text plan, persists a job, and dispatches it to the "
+        "Celery `pdf_ops` queue. The source PDF is never overwritten; on success a "
+        "new immutable version is committed. Replaying the same `Idempotency-Key` "
+        "returns the existing job."
+    ),
+    responses={
+        404: {"description": "Document not found"},
+        409: {"description": "Active job exists, version conflict, or idempotency reuse"},
+        422: {"description": "Invalid text edit plan"},
+        503: {"description": "Celery broker unavailable"},
+    },
+)
+def submit_text_edits(
+    document_id: UUID,
+    payload: TextEditsRequest,
+    request: Request,
+    service: JobService = Depends(get_job_service),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> TextEditsAccepted:
+    """Persist and dispatch an overlay text-edit job for an existing document."""
+    job = service.enqueue_text_edits(
+        str(document_id),
+        operations=[item.model_dump() for item in payload.operations],
+        expected_base_version_id=payload.expected_base_version_id,
+        idempotency_key=idempotency_key,
+        request_id=getattr(request.state, "request_id", None),
+    )
+    return TextEditsAccepted(
         document_id=job.document_id,
         job_id=job.job_id,
         status=job.status,

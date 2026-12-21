@@ -3,7 +3,7 @@
 **Built with Muhammad Zaid** · [Portfolio](http://muhammadzaidportfolio.netlify.app/)
 
 Enterprise-grade, browser-based PDF editor inspired by Adobe Acrobat.  
-Current stage: **Document CRUD + Day 8 Async Processing** (FastAPI backend + React/TypeScript/Vite shell + Celery page-operation worker). Authentication, database persistence, OCR, compression, redaction, and signing are **not implemented yet**.
+Current stage: **Document CRUD + Page/Text Editing + Day 8 Async Processing** (FastAPI backend + React/TypeScript/Vite shell + Celery worker). Authentication, database persistence, OCR, compression, redaction, and signing are **not implemented yet**.
 
 ## Documentation
 
@@ -71,6 +71,12 @@ If `celery` is still not found, run it as a module:
 python -m celery -A app.workers.celery_app:celery_app worker --loglevel=info --queues=pdf_ops
 ```
 
+On Windows, if the default prefork pool fails with a `billiard` handle-permission error (for example when launched from an automated shell), use the single-process pool:
+
+```bash
+python -m celery -A app.workers.celery_app:celery_app worker --loglevel=info --queues=pdf_ops --pool=solo
+```
+
 Check Redis before starting the worker:
 
 ```bash
@@ -79,7 +85,9 @@ redis-cli ping
 
 Expected output: `PONG`.
 
-The worker applies the page plan with `pypdf` and writes a new immutable version under `storage/versions`. The original upload is never overwritten. `GET /api/v1/documents/{id}/content` streams the latest committed version.
+The worker applies page plans with `pypdf` and overlay text edits with `reportlab`, then writes a new immutable version under `storage/versions`. The original upload is never overwritten. `GET /api/v1/documents/{id}/content` streams the latest committed version.
+
+Text editing is an R1 overlay MVP: the built-in Helvetica font supports Latin text; with `cover: true` the target region is whitened before new text is drawn. Arbitrary in-place rewriting of existing PDF content streams is **not** implemented.
 
 Document CRUD endpoints:
 
@@ -92,11 +100,12 @@ Document CRUD endpoints:
 
 Async endpoints:
 
-- `POST /api/v1/documents/{id}/page-ops` — accepts a plan and returns a `202` job id (send a unique `Idempotency-Key`).
+- `POST /api/v1/documents/{id}/page-ops` — accepts a page plan and returns a `202` job id.
+- `POST /api/v1/documents/{id}/text-edit` — accepts an overlay text plan and returns a `202` job id.
 - `GET /api/v1/jobs/{job_id}` — polls status, progress, safe error codes, and commit metadata.
 - `POST /api/v1/jobs/{job_id}/cancel` — cancels a queued job or requests cooperative cancellation of a running job.
 
-A `503 JOB_DISPATCH_FAILED` is returned honestly when Redis is unavailable; the local page plan is not lost.
+Send a unique `Idempotency-Key` on either submit endpoint for safe retries. A `503 JOB_DISPATCH_FAILED` is returned honestly when Redis is unavailable; the local edit plan is not lost. In the browser, **Edit PDF** handles page operations and **Edit Text** handles page content overlays.
 
 Run backend tests:
 

@@ -5,6 +5,7 @@ anyio==4.16.0
 billiard==4.3.2
 celery==5.7.0
 certifi==2026.11.20
+charset-normalizer==3.5.3
 click==8.5.1
 click-didyoumean==0.3.1
 click-plugins==1.1.1.2
@@ -20,6 +21,7 @@ iniconfig==2.3.1
 kombu==5.7.0
 opentelemetry-api==1.46.2
 packaging==26.3
+pillow==13.0.0
 pluggy==1.7.0
 prompt_toolkit==3.0.53
 pydantic==2.14.4
@@ -29,6 +31,7 @@ Pygments==2.21.0
 pypdf==6.21.4
 pytest==8.4.2
 python-dateutil==2.9.0.post0
+reportlab==4.4.4
 python-dotenv==1.2.4
 python-multipart==0.0.37
 PyYAML==6.0.5

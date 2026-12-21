@@ -2,10 +2,11 @@ import { useState } from 'react';
 import { useNavigate, useOutletContext, useParams } from 'react-router-dom';
 import { PageOrganizer } from '../components/PdfViewer/PageOrganizer';
 import { PdfViewer } from '../components/PdfViewer/PdfViewer';
-import { FileTextIcon, GripVerticalIcon } from '../components/Icons';
+import { TextEditor } from '../components/PdfViewer/TextEditor';
+import { FileTextIcon, GripVerticalIcon, TypeIcon } from '../components/Icons';
 import type { WorkspaceOutletContext } from '../layouts/AppLayout';
 
-type ViewerMode = 'view' | 'organize';
+type ViewerMode = 'view' | 'organize' | 'text';
 
 export function DocumentViewerPage() {
   const { documentId = '' } = useParams<{ documentId: string }>();
@@ -38,16 +39,35 @@ export function DocumentViewerPage() {
           <GripVerticalIcon width={16} height={16} />
           Edit PDF
         </button>
+        <button
+          type="button"
+          className={`viewer-mode-switch__btn viewer-mode-switch__btn--edit ${mode === 'text' ? 'viewer-mode-switch__btn--active' : ''}`}
+          aria-pressed={mode === 'text'}
+          title="Add or overlay text on a page"
+          onClick={() => setMode('text')}
+        >
+          <TypeIcon width={16} height={16} />
+          Edit Text
+        </button>
       </div>
 
-      {mode === 'view' ? (
+      {mode === 'view' && (
         <PdfViewer
           documentId={documentId}
           title={matched?.title}
           onBack={handleBack}
         />
-      ) : (
+      )}
+      {mode === 'organize' && (
         <PageOrganizer
+          key={documentId}
+          documentId={documentId}
+          title={matched?.title}
+          onBack={handleBack}
+        />
+      )}
+      {mode === 'text' && (
+        <TextEditor
           key={documentId}
           documentId={documentId}
           title={matched?.title}

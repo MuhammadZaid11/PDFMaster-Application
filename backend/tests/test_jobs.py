@@ -65,7 +65,7 @@ def test_page_ops_creates_version_without_mutating_source(tmp_path: Path) -> Non
     source_pdf = _make_pdf([200, 300, 400])
     holder: dict[str, JobService] = {}
 
-    def eager_dispatch(job_id: str, *, queue_name: str) -> str:
+    def eager_dispatch(job_id: str, *, queue_name: str, task_name: str) -> str:
         holder["service"].process_page_ops(job_id)
         return "eager-task-1"
 
@@ -132,7 +132,7 @@ def test_idempotency_key_replays_existing_job(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
     holder: dict[str, JobService] = {}
 
-    def eager_dispatch(job_id: str, *, queue_name: str) -> str:
+    def eager_dispatch(job_id: str, *, queue_name: str, task_name: str) -> str:
         holder["service"].process_page_ops(job_id)
         return "eager-task-2"
 
@@ -189,7 +189,7 @@ def test_second_page_op_commits_version_two(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
     holder: dict[str, JobService] = {}
 
-    def eager_dispatch(job_id: str, *, queue_name: str) -> str:
+    def eager_dispatch(job_id: str, *, queue_name: str, task_name: str) -> str:
         holder["service"].process_page_ops(job_id)
         return f"eager-{job_id}"
 
@@ -255,7 +255,7 @@ def test_duplicate_page_is_committed_as_a_new_version(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
     holder: dict[str, JobService] = {}
 
-    def eager_dispatch(job_id: str, *, queue_name: str) -> str:
+    def eager_dispatch(job_id: str, *, queue_name: str, task_name: str) -> str:
         holder["service"].process_page_ops(job_id)
         return f"eager-{job_id}"
 

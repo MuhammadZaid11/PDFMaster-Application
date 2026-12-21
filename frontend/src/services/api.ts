@@ -10,6 +10,7 @@ import type {
   PageOperationsAccepted,
   PageOperationsRequest,
 } from '../types/pageOperations';
+import type { TextEditsRequest } from '../types/textEdits';
 
 const DEFAULT_API_BASE_URL = 'http://127.0.0.1:8000/api/v1';
 const DEFAULT_TIMEOUT_MS = 10_000;
@@ -430,6 +431,34 @@ export function savePageOperations(
 
   return apiRequest<PageOperationsAccepted>(
     `/documents/${encodeURIComponent(cleanId)}/page-ops`,
+    {
+      method: 'POST',
+      body: payload,
+      headers,
+      signal: options.signal,
+    },
+  );
+}
+
+/**
+ * Submit an overlay text-edit plan.
+ *
+ * The worker writes a new immutable PDF version; the original upload is never
+ * overwritten. Broker/edit failures are surfaced as real API errors.
+ */
+export function saveTextEdits(
+  documentId: string,
+  payload: TextEditsRequest,
+  options: JobRequestOptions = {},
+): Promise<PageOperationsAccepted> {
+  const cleanId = validateJobUuid(documentId, 'INVALID_DOCUMENT_ID', 'document identifier');
+  const headers = new Headers();
+  if (options.idempotencyKey) {
+    headers.set('Idempotency-Key', options.idempotencyKey);
+  }
+
+  return apiRequest<PageOperationsAccepted>(
+    `/documents/${encodeURIComponent(cleanId)}/text-edit`,
     {
       method: 'POST',
       body: payload,

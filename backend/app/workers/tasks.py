@@ -40,3 +40,20 @@ def process_page_ops(task: Task, job_id: str) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001 - Celery needs a real failure signal
         logger.exception("Celery task failed for job %s: %s", job_id, exc)
         raise
+
+
+@celery_app.task(bind=True, name="pdfmaster.process_text_edits")
+def process_text_edits(task: Task, job_id: str) -> dict[str, Any]:
+    """Apply a queued overlay text plan and commit a new document version."""
+    settings = get_settings()
+    service = create_job_service(settings)
+
+    try:
+        return service.process_text_edits(
+            job_id,
+            worker_id=str(task.request.id),
+            heartbeat=lambda job: _publish_progress(task, job),
+        )
+    except Exception as exc:  # noqa: BLE001 - Celery needs a real failure signal
+        logger.exception("Celery text-edit task failed for job %s: %s", job_id, exc)
+        raise
