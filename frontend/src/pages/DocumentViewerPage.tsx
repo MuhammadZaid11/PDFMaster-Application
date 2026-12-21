@@ -30,12 +30,13 @@ export function DocumentViewerPage() {
         </button>
         <button
           type="button"
-          className={`viewer-mode-switch__btn ${mode === 'organize' ? 'viewer-mode-switch__btn--active' : ''}`}
+          className={`viewer-mode-switch__btn viewer-mode-switch__btn--edit ${mode === 'organize' ? 'viewer-mode-switch__btn--active' : ''}`}
           aria-pressed={mode === 'organize'}
+          title="Reorder, rotate, duplicate, or delete pages"
           onClick={() => setMode('organize')}
         >
           <GripVerticalIcon width={16} height={16} />
-          Organize pages
+          Edit PDF
         </button>
       </div>
 

@@ -61,10 +61,30 @@ class JobDispatcher(Protocol):
         ...
 
 
+def _ensure_broker_reachable() -> None:
+    """Preflight Redis so a dead broker returns 503 quickly instead of hanging."""
+    from redis import Redis
+
+    from app.core.config import get_settings
+
+    settings = get_settings()
+    client = Redis.from_url(
+        settings.celery_broker_url,
+        socket_connect_timeout=1,
+        socket_timeout=1,
+    )
+    try:
+        if not client.ping():
+            raise ConnectionError("Redis broker did not respond.")
+    finally:
+        client.close()
+
+
 def dispatch_page_op_job(job_id: str, *, queue_name: str) -> str:
     """Send a page-op job to the Celery pdf_ops queue (real broker required)."""
     from app.workers.celery_app import celery_app
 
+    _ensure_broker_reachable()
     result = celery_app.send_task(
         "pdfmaster.process_page_ops",
         kwargs={"job_id": job_id},

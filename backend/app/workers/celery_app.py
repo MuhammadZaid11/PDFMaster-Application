@@ -32,8 +32,21 @@ celery_app.conf.update(
     task_default_retry_delay=settings.celery_task_default_retry_delay_seconds,
     task_max_retries=settings.celery_task_max_retries,
     result_expires=settings.celery_result_expires_seconds,
+    broker_connection_timeout=2,
+    broker_connection_retry=False,
+    broker_connection_retry_on_startup=False,
+    broker_connection_max_retries=0,
     broker_transport_options={
         "visibility_timeout": settings.celery_visibility_timeout_seconds,
+        # Fail fast in the API request instead of hanging when Redis is down.
+        "socket_connect_timeout": 2,
+        "socket_timeout": 2,
+        "retry_policy": {
+            "max_retries": 0,
+            "interval_start": 0,
+            "interval_step": 0,
+            "interval_max": 0,
+        },
     },
     worker_send_task_events=True,
     task_send_sent_event=True,

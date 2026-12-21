@@ -120,7 +120,7 @@ export function PdfViewer({ documentId, title, onBack }: PdfViewerProps) {
       />
 
       <div className="pdf-viewer__notice">
-        Development viewer preview · Authentication and workspace access controls are not enabled yet (R1).
+        Local demo mode · Sign-in and workspace access controls are not enabled yet (R1). Page edits are available in <strong>Edit PDF</strong>.
       </div>
 
       <div ref={stageRef} className="pdf-stage">
