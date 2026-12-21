@@ -9,6 +9,30 @@ from reportlab.pdfbase.pdfmetrics import stringWidth
 FONT_FAMILIES = ("Helvetica", "Times", "Courier")
 TEXT_ALIGNMENTS = ("left", "center", "right")
 
+# The 14 PDF base fonts. Only the non-symbol ones we can safely measure are
+# allowed for true in-place rewriting. Embedded subsets are explicitly rejected.
+BUILTIN_BASE_FONTS = frozenset(
+    {
+        "Helvetica",
+        "Helvetica-Bold",
+        "Helvetica-Oblique",
+        "Helvetica-BoldOblique",
+        "Times-Roman",
+        "Times-Bold",
+        "Times-Italic",
+        "Times-BoldItalic",
+        "Courier",
+        "Courier-Bold",
+        "Courier-Oblique",
+        "Courier-BoldOblique",
+        "Symbol",
+        "ZapfDingbats",
+    }
+)
+EDITABLE_BASE_FONTS = frozenset(
+    name for name in BUILTIN_BASE_FONTS if not name.startswith(("Symbol", "ZapfDingbats"))
+)
+
 _BASE_FONTS: dict[str, dict[tuple[bool, bool], str]] = {
     "Helvetica": {
         (False, False): "Helvetica",
@@ -44,6 +68,16 @@ def normalize_base_font(name: str | None) -> str:
     if "+" in clean:
         clean = clean.split("+", 1)[1]
     return clean or "Helvetica"
+
+
+def is_subset_font(name: str | None) -> bool:
+    """True when /BaseFont has an embedded subset prefix such as /ABCDEF+Helvetica."""
+    return "+" in str(name or "").lstrip("/")
+
+
+def is_editable_builtin_font(name: str | None) -> bool:
+    """True only for a plain, measurable PDF base font with no embedded subset."""
+    return not is_subset_font(name) and normalize_base_font(name) in EDITABLE_BASE_FONTS
 
 
 def measure_text(text: str, base_font: str, font_size: float) -> float:

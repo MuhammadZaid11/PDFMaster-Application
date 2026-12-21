@@ -785,8 +785,9 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
         {mode === 'inplace' ? (
           <>
             <strong>Replace existing</strong> rewrites matched text operators in a new immutable
-            PDF version. It works on text-based PDFs with Latin text; scanned or complex pages fail
-            with a clear error instead of pretending success.
+            PDF version. It needs simple text with a plain built-in font; embedded fonts, kerning,
+            spacing, or scanned pages are rejected instead of corrupting the line. Use{' '}
+            <strong>Overlay</strong> with <strong>Cover</strong> for those PDFs.
           </>
         ) : (
           <>

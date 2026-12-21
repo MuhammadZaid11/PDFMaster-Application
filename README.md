@@ -90,7 +90,7 @@ The worker applies page plans with `pypdf`, draws overlay text with `reportlab`,
 Text editing has two real modes:
 
 - `overlay` draws styled text on top of the page. With `cover: true`, the target region is whitened first.
-- `inplace` rewrites matched text operators in the PDF content stream. It supports exact single-line matches, occurrence/replace-all, Helvetica/Times/Courier families, bold, italic, RGB presets, and left/center/right alignment inside the edited region. It is intentionally limited to readable, text-based PDFs using built-in Latin fonts; scanned pages, complex text layouts, and unsupported characters fail with safe errors instead of claiming success.
+- `inplace` rewrites matched text operators in the PDF content stream. It supports exact single-line matches, occurrence/replace-all, Helvetica/Times/Courier families, bold, italic, RGB presets, and left/center/right alignment inside the edited region. It is intentionally limited to simple text using plain built-in Latin fonts. Embedded/composite fonts, custom encodings, kerning adjustments, character/word spacing, scaling, rotated text, scanned pages, and unsupported characters fail with safe errors instead of claiming success or corrupting a line. Use `overlay` with `cover: true` for those documents.
 
 Document CRUD endpoints:
 

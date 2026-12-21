@@ -4,8 +4,8 @@ import io
 from pathlib import Path
 
 from fastapi.testclient import TestClient
-from pypdf import PdfReader
-from pypdf.generic import ContentStream
+from pypdf import PdfReader, PdfWriter
+from pypdf.generic import ContentStream, NameObject
 from reportlab.pdfgen import canvas
 
 from app.api.deps import get_job_service
@@ -20,6 +20,17 @@ def _make_text_pdf(items: list[tuple[str, float, float]]) -> bytes:
     pdf.setFont("Helvetica", 14)
     for text, x, y in items:
         pdf.drawString(x, y, text)
+    pdf.save()
+    return buffer.getvalue()
+
+
+def _make_raw_content_pdf(content: str) -> bytes:
+    """Create a one-page PDF with explicit text operators for edge-case tests."""
+    buffer = io.BytesIO()
+    pdf = canvas.Canvas(buffer, pagesize=(300, 200))
+    pdf.setFont("Helvetica", 14)
+    pdf._code.append(content)
+    pdf.showPage()
     pdf.save()
     return buffer.getvalue()
 
@@ -243,3 +254,117 @@ def test_inplace_unsupported_characters_fail_job(tmp_path: Path) -> None:
     assert body["error"]["code"] == "UNSUPPORTED_TEXT_CHARACTER"
     assert not settings.resolved_version_storage_dir.exists()
     assert (settings.upload_storage_dir / f"{document_id}.pdf").read_bytes() == source_pdf
+
+
+def test_inplace_edits_later_chunk_without_corrupting_preceding_text(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    source_pdf = _make_raw_content_pdf(
+        "BT /F1 14 Tf 1 0 0 1 20 150 Tm (Hello ) Tj (World) Tj ET"
+    )
+    service = _eager_service(settings)
+    client = _client(settings, service)
+    document_id = _upload(client, source_pdf)
+
+    response = client.post(
+        f"/api/v1/documents/{document_id}/text-edit",
+        json={
+            "mode": "inplace",
+            "operations": [
+                {"page": 1, "find": "World", "text": "New", "color": "#1D4ED8"}
+            ],
+        },
+    )
+    assert response.status_code == 202, response.text
+    job = client.get(f"/api/v1/jobs/{response.json()['job_id']}").json()
+    assert job["status"] == "succeeded", job
+
+    served = client.get(f"/api/v1/documents/{document_id}/content").content
+    extracted = PdfReader(io.BytesIO(served)).pages[0].extract_text() or ""
+    assert "Hello " in extracted
+    assert "New" in extracted
+    assert "World" not in extracted
+    assert extracted.replace("\n", " ").strip() == "Hello New"
+
+
+def test_inplace_rejects_embedded_subset_font(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    source_pdf = _make_text_pdf([("Hello PDF", 20, 150)])
+
+    reader = PdfReader(io.BytesIO(source_pdf))
+    writer = PdfWriter()
+    writer.clone_document_from_reader(reader)
+    fonts = writer.pages[0]["/Resources"]["/Font"].get_object()
+    fonts["/F1"].get_object()[NameObject("/BaseFont")] = NameObject("/ABCDEF+Calibri")
+    modified = io.BytesIO()
+    writer.write(modified)
+    writer.close()
+    source_pdf = modified.getvalue()
+
+    service = _eager_service(settings)
+    client = _client(settings, service)
+    document_id = _upload(client, source_pdf)
+
+    response = client.post(
+        f"/api/v1/documents/{document_id}/text-edit",
+        json={
+            "mode": "inplace",
+            "operations": [
+                {"page": 1, "find": "Hello PDF", "text": "Replacement"}
+            ],
+        },
+    )
+    assert response.status_code == 202, response.text
+    job = client.get(f"/api/v1/jobs/{response.json()['job_id']}").json()
+    assert job["status"] == "failed", job
+    assert job["error_code"] == "UNSUPPORTED_TEXT_FONT"
+    assert not settings.resolved_version_storage_dir.exists()
+
+
+def test_inplace_rejects_kerning_adjustments(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    source_pdf = _make_raw_content_pdf(
+        "BT /F1 14 Tf 1 0 0 1 20 150 Tm [(Hello) -120 ( PDF)] TJ ET"
+    )
+    service = _eager_service(settings)
+    client = _client(settings, service)
+    document_id = _upload(client, source_pdf)
+
+    response = client.post(
+        f"/api/v1/documents/{document_id}/text-edit",
+        json={
+            "mode": "inplace",
+            "operations": [
+                {"page": 1, "find": "Hello PDF", "text": "Replacement"}
+            ],
+        },
+    )
+    assert response.status_code == 202, response.text
+    job = client.get(f"/api/v1/jobs/{response.json()['job_id']}").json()
+    assert job["status"] == "failed", job
+    assert job["error_code"] == "UNSUPPORTED_TEXT_STRUCTURE"
+    assert not settings.resolved_version_storage_dir.exists()
+
+
+def test_inplace_rejects_character_spacing(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    source_pdf = _make_raw_content_pdf(
+        "BT /F1 14 Tf 2 Tc 1 0 0 1 20 150 Tm (Hello PDF) Tj ET"
+    )
+    service = _eager_service(settings)
+    client = _client(settings, service)
+    document_id = _upload(client, source_pdf)
+
+    response = client.post(
+        f"/api/v1/documents/{document_id}/text-edit",
+        json={
+            "mode": "inplace",
+            "operations": [
+                {"page": 1, "find": "Hello PDF", "text": "Replacement"}
+            ],
+        },
+    )
+    assert response.status_code == 202, response.text
+    job = client.get(f"/api/v1/jobs/{response.json()['job_id']}").json()
+    assert job["status"] == "failed", job
+    assert job["error_code"] == "UNSUPPORTED_TEXT_STRUCTURE"
+    assert not settings.resolved_version_storage_dir.exists()

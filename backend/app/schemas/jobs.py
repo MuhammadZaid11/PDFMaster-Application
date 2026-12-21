@@ -45,7 +45,7 @@ class TextEditOperationIn(BaseModel):
     color: str | None = Field(default=None, description="Hex text color, e.g. #111827.")
     font_family: Literal["Helvetica", "Times", "Courier"] | None = Field(
         default=None,
-        description="Built-in PDF font family. Omit to keep the original font in in-place mode.",
+        description="Built-in PDF font family. In-place mode requires a plain built-in source font.",
     )
     bold: bool | None = Field(default=None, description="Bold style; omit to keep the original.")
     italic: bool | None = Field(default=None, description="Italic style; omit to keep the original.")

@@ -8,7 +8,7 @@ Every successful edit returns a brand-new PDF; the source bytes are untouched.
 
 import io
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from pypdf import PdfWriter
@@ -26,6 +26,8 @@ from app.services.pdf_engine import _open_reader
 from app.services.pdf_fonts import (
     FONT_FAMILIES,
     TEXT_ALIGNMENTS,
+    is_editable_builtin_font,
+    is_subset_font,
     measure_text,
     normalize_base_font,
     resolve_base_font,
@@ -56,6 +58,11 @@ class _TextState:
     tm: Matrix = IDENTITY
     tlm: Matrix = IDENTITY
     leading: float = 0.0
+    char_spacing: float = 0.0
+    word_spacing: float = 0.0
+    horiz_scaling: float = 100.0
+    rise: float = 0.0
+    matrix_reliable: bool = True
 
 
 @dataclass
@@ -256,6 +263,7 @@ def _rewrite_page(page: Any, writer: PdfWriter, pending: list[_PendingEdit]) -> 
     content = ContentStream(source, writer)
     output_operations: list[tuple[list[Any], bytes]] = []
     state = _TextState()
+    graphics_stack: list[_TextState] = []
     font_cache: dict[str, NameObject] = {}
     replaced = 0
 
@@ -263,9 +271,24 @@ def _rewrite_page(page: Any, writer: PdfWriter, pending: list[_PendingEdit]) -> 
         op = bytes(operator).strip()
         original_operands = list(operands)
 
+        if op == b"q":
+            graphics_stack.append(replace(state))
+            output_operations.append((original_operands, op))
+            continue
+        if op == b"Q":
+            current_tm, current_tlm = state.tm, state.tlm
+            if graphics_stack:
+                state = graphics_stack.pop()
+                state.tm, state.tlm = current_tm, current_tlm
+            else:
+                state.matrix_reliable = False
+            output_operations.append((original_operands, op))
+            continue
+
         if op == b"BT":
             state.tm = IDENTITY
             state.tlm = IDENTITY
+            state.matrix_reliable = True
             output_operations.append((original_operands, op))
             continue
         if op == b"Tf":
@@ -292,55 +315,107 @@ def _rewrite_page(page: Any, writer: PdfWriter, pending: list[_PendingEdit]) -> 
             )
         elif op == b"TL" and original_operands:
             state.leading = _as_float(original_operands[0])
+        elif op == b"Tc" and original_operands:
+            state.char_spacing = _as_float(original_operands[0])
+        elif op == b"Tw" and original_operands:
+            state.word_spacing = _as_float(original_operands[0])
+        elif op == b"Tz" and original_operands:
+            state.horiz_scaling = _as_float(original_operands[0])
+        elif op == b"Ts" and original_operands:
+            state.rise = _as_float(original_operands[0])
         elif op == b"Tm" and len(original_operands) >= 6:
             state.tm = tuple(_as_float(item) for item in original_operands[:6])  # type: ignore[assignment]
             state.tlm = state.tm
+            state.matrix_reliable = True
         elif op == b"Td" and len(original_operands) >= 2:
             state.tlm = _translate(state.tlm, _as_float(original_operands[0]), _as_float(original_operands[1]))
             state.tm = state.tlm
+            state.matrix_reliable = True
         elif op == b"TD" and len(original_operands) >= 2:
             tx, ty = (_as_float(item) for item in original_operands[:2])
             state.leading = -ty
             state.tlm = _translate(state.tlm, tx, ty)
             state.tm = state.tlm
+            state.matrix_reliable = True
         elif op == b"T*":
             state.tlm = _translate(state.tlm, 0.0, -state.leading)
             state.tm = state.tlm
+            state.matrix_reliable = True
 
         if op not in TEXT_SHOW_OPERATORS:
             output_operations.append((original_operands, op))
             continue
 
-        pre_operations = _normalize_text_show(state, output_operations, original_operands, op)
-        text, text_operand_index = _decoded_text(original_operands, op)
+        _normalize_text_show(state, output_operations, original_operands, op)
+        text, text_operand_index, adjustment_sum, plain_show = _decoded_text(original_operands, op)
         edit = _next_match(pending, text)
 
-        if edit is None:
-            if op == b"TJ":
-                output_operations.append((original_operands, op))
-            else:
-                output_operations.append(([original_operands[text_operand_index]], b"Tj"))
+        if edit is not None:
+            if not state.matrix_reliable:
+                raise TextEditError(
+                    "UNSUPPORTED_TEXT_STRUCTURE",
+                    "Earlier text on this line uses a font or spacing that cannot be measured safely.",
+                )
+            if not plain_show:
+                raise TextEditError(
+                    "UNSUPPORTED_TEXT_STRUCTURE",
+                    "This line uses kerning adjustments that cannot be rewritten safely.",
+                )
+
+            _append_replacement(
+                output_operations,
+                page,
+                writer,
+                state,
+                edit.spec,
+                font_cache,
+                text,
+            )
+            replaced += 1
+            if not edit.spec["replace_all"]:
+                edit.done = True
+            # _append_replacement advances state.tm to the original text end.
             continue
 
-        _append_replacement(
-            output_operations,
-            page,
-            writer,
-            state,
-            edit.spec,
-            font_cache,
-            text,
-        )
-        replaced += 1
-        if not edit.spec["replace_all"]:
-            edit.done = True
-        if pre_operations:
-            # Already emitted by _normalize_text_show; keep the count explicit.
-            pass
+        if op == b"TJ":
+            output_operations.append((original_operands, op))
+        else:
+            output_operations.append(([original_operands[text_operand_index]], b"Tj"))
+
+        # Track the PDF's own text advance so a later match on the same line is
+        # rewritten at the correct position instead of overwriting the line.
+        advance = _try_text_advance(page, state, text, adjustment_sum)
+        if advance is None:
+            state.matrix_reliable = False
+        else:
+            state.tm = _translate(state.tm, advance, 0.0)
 
     content.operations = output_operations
     page.replace_contents(content)
     return replaced
+
+
+def _try_text_advance(
+    page: Any,
+    state: _TextState,
+    text: str,
+    adjustment_sum: float,
+) -> float | None:
+    """Return the horizontal advance of a text-show op, or None if unmeasurable."""
+    try:
+        base_font = _original_base_font(page, state.font_name)
+    except TextEditError:
+        return None
+
+    a, b, c, d, _, _ = state.tm
+    if not _near(b, 0.0) or not _near(c, 0.0) or a <= 0 or d <= 0:
+        return None
+
+    width = measure_text(text, base_font, state.font_size)
+    width += len(text) * state.char_spacing
+    width += text.count(" ") * state.word_spacing
+    width -= (adjustment_sum / 1000.0) * state.font_size
+    return width * (state.horiz_scaling / 100.0)
 
 
 def _normalize_text_show(
@@ -355,26 +430,45 @@ def _normalize_text_show(
         emitted.append(([], b"T*"))
         state.tlm = _translate(state.tlm, 0.0, -state.leading)
         state.tm = state.tlm
+        state.matrix_reliable = True
     elif operator == b'"' and len(operands) >= 3:
         emitted.append(([operands[0]], b"Tw"))
         emitted.append(([operands[1]], b"Tc"))
         emitted.append(([], b"T*"))
         state.tlm = _translate(state.tlm, 0.0, -state.leading)
         state.tm = state.tlm
+        state.matrix_reliable = True
     output_operations.extend(emitted)
     return emitted
 
 
-def _decoded_text(operands: list[Any], operator: bytes) -> tuple[str, int]:
+def _decoded_text(operands: list[Any], operator: bytes) -> tuple[str, int, float, bool]:
+    """Return text, operand index, TJ adjustment sum, and whether edits are safe.
+
+    TJ numbers are thousandths of text-space adjustment; a positive number moves
+    the next glyph left. Edited ops with non-zero adjustments are rejected
+    because one replacement string cannot reproduce the original advance.
+    """
     if operator == b"TJ":
         if not operands or not isinstance(operands[0], ArrayObject):
             raise TextEditError("UNSUPPORTED_CONTENT_STREAM", "Unsupported TJ text operator.")
-        parts = [_operand_text(item) for item in operands[0] if _is_text_operand(item)]
-        return "".join(parts), 0
+        parts: list[str] = []
+        adjustment_sum = 0.0
+        plain = True
+        for item in operands[0]:
+            if _is_text_operand(item):
+                parts.append(_operand_text(item))
+                continue
+            try:
+                adjustment_sum += float(item)
+            except (TypeError, ValueError):
+                plain = False
+        plain = plain and _near(adjustment_sum, 0.0)
+        return "".join(parts), 0, adjustment_sum, plain
     index = 2 if operator == b'"' else 0
     if index >= len(operands):
         raise TextEditError("UNSUPPORTED_CONTENT_STREAM", "Text operator has no string operand.")
-    return _operand_text(operands[index]), index
+    return _operand_text(operands[index]), index, 0.0, True
 
 
 def _is_text_operand(value: Any) -> bool:
@@ -409,12 +503,33 @@ def _append_replacement(
     font_cache: dict[str, NameObject],
     found_text: str,
 ) -> None:
-    original_base = normalize_base_font(_font_base_name(page, state.font_name))
-    original_family = original_base.split("-")[0]
+    original_base = _original_base_font(page, state.font_name)
+    original_family = original_base.split("-", 1)[0]
     if original_family not in FONT_FAMILIES:
-        original_family = "Helvetica"
+        raise TextEditError(
+            "UNSUPPORTED_TEXT_FONT",
+            "This line uses a font whose advance width cannot be measured safely.",
+        )
     original_bold = "Bold" in original_base
     original_italic = "Oblique" in original_base or "Italic" in original_base
+
+    if (
+        not _near(state.char_spacing, 0.0)
+        or not _near(state.word_spacing, 0.0)
+        or not _near(state.horiz_scaling, 100.0)
+        or not _near(state.rise, 0.0)
+    ):
+        raise TextEditError(
+            "UNSUPPORTED_TEXT_STRUCTURE",
+            "This line uses character spacing or scaling that cannot be rewritten safely.",
+        )
+
+    a, b, c, d, _, _ = state.tm
+    if not _near(b, 0.0) or not _near(c, 0.0) or a <= 0 or d <= 0:
+        raise TextEditError(
+            "UNSUPPORTED_TEXT_STRUCTURE",
+            "Rotated or skewed text cannot be rewritten safely in place.",
+        )
 
     change_font = (
         spec["font_family"] is not None
@@ -445,7 +560,7 @@ def _append_replacement(
     if change_color:
         output.append(([FloatObject(value) for value in new_color], b"rg"))
 
-    old_width = measure_text(found_text.strip(), original_base, state.font_size)
+    old_width = measure_text(found_text, original_base, state.font_size)
     new_width = measure_text(spec["text"], new_base, new_size)
     align = spec["align"] or "left"
     if align == "center":
@@ -469,6 +584,8 @@ def _append_replacement(
 
     final_tm = _translate(state.tm, old_width, 0.0)
     output.append(([FloatObject(value) for value in final_tm], b"Tm"))
+    state.tm = final_tm
+    state.matrix_reliable = True
     if change_font or change_size:
         output.append(([state.font_name or font_name, FloatObject(state.font_size)], b"Tf"))
     if change_color:
@@ -509,20 +626,75 @@ def _ensure_font_resource(page: Any, writer: PdfWriter, base_font: str) -> NameO
     return NameObject(name)
 
 
-def _font_base_name(page: Any, resource_name: NameObject | None) -> str | None:
-    if resource_name is None:
-        return None
+def _original_base_font(page: Any, resource_name: NameObject | None) -> str:
+    """Resolve the source font only when its exact advance width is known.
+
+    Embedded subsets, composite fonts, symbol fonts, descriptor-backed fonts,
+    and custom /Differences encodings cannot be measured reliably with the
+    built-in metrics, so they are rejected instead of silently corrupting text.
+    """
+    if not isinstance(resource_name, NameObject):
+        raise TextEditError(
+            "UNSUPPORTED_TEXT_FONT",
+            "This line does not declare a measurable PDF font.",
+        )
+
     resources = page.get("/Resources")
     if resources is None:
-        return None
+        raise TextEditError("UNSUPPORTED_TEXT_FONT", "This page has no font resources.")
     fonts = resources.get_object().get("/Font")
     if fonts is None:
-        return None
+        raise TextEditError("UNSUPPORTED_TEXT_FONT", "This page has no font resources.")
+
     font = fonts.get_object().get(str(resource_name))
     if font is None:
-        return None
-    base = font.get_object().get("/BaseFont")
-    return normalize_base_font(str(base) if base is not None else None)
+        raise TextEditError(
+            "UNSUPPORTED_TEXT_FONT",
+            "The font used by this line is not available for safe editing.",
+        )
+
+    font_obj = font.get_object()
+    if str(font_obj.get("/Subtype", "")) != "/Type1":
+        raise TextEditError(
+            "UNSUPPORTED_TEXT_FONT",
+            "Composite or embedded fonts cannot be rewritten safely in place.",
+        )
+
+    raw_base = str(font_obj.get("/BaseFont", ""))
+    if is_subset_font(raw_base) or not is_editable_builtin_font(raw_base):
+        raise TextEditError(
+            "UNSUPPORTED_TEXT_FONT",
+            "This line uses an embedded or non-standard font that cannot be measured safely.",
+        )
+    if font_obj.get("/FontDescriptor") is not None:
+        raise TextEditError(
+            "UNSUPPORTED_TEXT_FONT",
+            "Embedded font descriptors are not supported for in-place editing.",
+        )
+
+    encoding = font_obj.get("/Encoding")
+    if encoding is not None:
+        encoding_obj = encoding.get_object()
+        if isinstance(encoding_obj, DictionaryObject) and "/Differences" in encoding_obj:
+            raise TextEditError(
+                "UNSUPPORTED_TEXT_FONT",
+                "Custom font encodings cannot be rewritten safely in place.",
+            )
+        if isinstance(encoding_obj, NameObject) and str(encoding_obj) not in {
+            "/WinAnsiEncoding",
+            "/StandardEncoding",
+            "/MacRomanEncoding",
+        }:
+            raise TextEditError(
+                "UNSUPPORTED_TEXT_FONT",
+                "This font encoding is not supported for in-place editing.",
+            )
+
+    return normalize_base_font(raw_base)
+
+
+def _near(value: float, target: float) -> bool:
+    return abs(value - target) <= 1e-4
 
 
 def _hex_color(value: str) -> Color:
