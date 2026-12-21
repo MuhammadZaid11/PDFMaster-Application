@@ -3,14 +3,13 @@ import { Outlet } from 'react-router-dom';
 import { SparklesIcon } from '../components/Icons';
 import { Sidebar } from '../components/Sidebar';
 import { TopHeader } from '../components/TopHeader';
-import {
-  MOCK_DOCUMENTS,
-  MOCK_NOTIFICATIONS,
-  MOCK_USER_PROFILE,
-} from '../data/mockDocuments';
+import { MOCK_NOTIFICATIONS, MOCK_USER_PROFILE } from '../data/mockDocuments';
 import { useApiHealth, type HealthState } from '../hooks/useApiHealth';
+import { useDocuments } from '../hooks/useDocuments';
+import { describeApiError } from '../services/api';
 import type {
   DocumentDisplayMode,
+  DocumentUpdateRequest,
   DocumentUploadResponse,
   PdfDocumentItem,
 } from '../types/document';
@@ -21,9 +20,16 @@ export interface WorkspaceOutletContext {
   onClearSearch: () => void;
   displayMode: DocumentDisplayMode;
   onDisplayModeChange: (mode: DocumentDisplayMode) => void;
-  onToggleStar: (id: string) => void;
+  onToggleStar: (id: string) => Promise<void>;
+  onUpdateMetadata: (id: string, payload: DocumentUpdateRequest) => Promise<void>;
+  onDeleteDocument: (id: string) => Promise<void>;
+  onRestoreDocument: (id: string) => Promise<void>;
   onDocumentUploaded: (result: DocumentUploadResponse) => void;
   onShowNotice: (message: string) => void;
+  documentsLoading: boolean;
+  documentsError: string | null;
+  pendingDocumentIds: ReadonlySet<string>;
+  onRefreshDocuments: () => void;
   healthState: HealthState;
   retryHealth: () => void;
 }
@@ -33,37 +39,68 @@ export function AppLayout() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [displayMode, setDisplayMode] = useState<DocumentDisplayMode>('grid');
-  const [documents, setDocuments] = useState<PdfDocumentItem[]>(MOCK_DOCUMENTS);
   const [notice, setNotice] = useState<string | null>(null);
+  const {
+    documents,
+    isLoading: documentsLoading,
+    error: documentsError,
+    pendingIds,
+    refresh,
+    addUploadedDocument,
+    updateMetadata,
+    toggleStar,
+    deleteOne,
+    restoreOne,
+  } = useDocuments();
 
   const onShowNotice = useCallback((message: string) => {
     setNotice(message);
   }, []);
 
-  const onToggleStar = useCallback((id: string) => {
-    setDocuments((prev) =>
-      prev.map((doc) => (doc.id === id ? { ...doc, isStarred: !doc.isStarred } : doc)),
-    );
-  }, []);
+  const onToggleStar = useCallback(
+    async (id: string) => {
+      try {
+        await toggleStar(id);
+      } catch (err: unknown) {
+        onShowNotice(describeApiError(err, 'Unable to update the star state.'));
+      }
+    },
+    [onShowNotice, toggleStar],
+  );
 
-  const onDocumentUploaded = useCallback((result: DocumentUploadResponse) => {
-    const newDoc: PdfDocumentItem = {
-      id: result.document_id,
-      title: result.original_filename,
-      status: 'ready',
-      pageCount: null,
-      sizeBytes: result.file_size,
-      versionNumber: 1,
-      isLikelyScanned: false,
-      isStarred: false,
-      isShared: false,
-      isTrashed: false,
-      updatedAt: result.created_at,
-      ownerName: MOCK_USER_PROFILE.name,
-      folderName: 'Uploads',
-    };
-    setDocuments((prev) => [newDoc, ...prev]);
-  }, []);
+  const onUpdateMetadata = useCallback(
+    async (id: string, payload: DocumentUpdateRequest) => {
+      await updateMetadata(id, payload);
+    },
+    [updateMetadata],
+  );
+
+  const onDeleteDocument = useCallback(
+    async (id: string) => {
+      await deleteOne(id);
+    },
+    [deleteOne],
+  );
+
+  const onRestoreDocument = useCallback(
+    async (id: string) => {
+      await restoreOne(id);
+    },
+    [restoreOne],
+  );
+
+  const onDocumentUploaded = useCallback(
+    (result: DocumentUploadResponse) => {
+      addUploadedDocument(result);
+    },
+    [addUploadedDocument],
+  );
+
+  const onRefreshDocuments = useCallback(() => {
+    void refresh().catch((err: unknown) => {
+      onShowNotice(describeApiError(err, 'Unable to refresh documents.'));
+    });
+  }, [onShowNotice, refresh]);
 
   const counts = useMemo(
     () => ({
@@ -88,8 +125,15 @@ export function AppLayout() {
       displayMode,
       onDisplayModeChange: setDisplayMode,
       onToggleStar,
+      onUpdateMetadata,
+      onDeleteDocument,
+      onRestoreDocument,
       onDocumentUploaded,
       onShowNotice,
+      documentsLoading,
+      documentsError,
+      pendingDocumentIds: pendingIds,
+      onRefreshDocuments,
       healthState,
       retryHealth,
     }),
@@ -98,8 +142,15 @@ export function AppLayout() {
       searchQuery,
       displayMode,
       onToggleStar,
+      onUpdateMetadata,
+      onDeleteDocument,
+      onRestoreDocument,
       onDocumentUploaded,
       onShowNotice,
+      documentsLoading,
+      documentsError,
+      pendingIds,
+      onRefreshDocuments,
       healthState,
       retryHealth,
     ],
@@ -123,6 +174,22 @@ export function AppLayout() {
           notifications={MOCK_NOTIFICATIONS}
           user={MOCK_USER_PROFILE}
         />
+
+        {documentsError && (
+          <div className="preview-banner preview-banner--error" role="alert">
+            <span className="preview-banner__icon" aria-hidden="true">
+              <SparklesIcon width={17} height={17} />
+            </span>
+            <span>Document library unavailable: {documentsError}</span>
+            <button
+              type="button"
+              className="preview-banner__dismiss"
+              onClick={onRefreshDocuments}
+            >
+              Retry
+            </button>
+          </div>
+        )}
 
         {notice && (
           <div className="preview-banner" role="status" aria-live="polite">
@@ -156,7 +223,7 @@ export function AppLayout() {
             >
               Muhammad Zaid
             </a>{' '}
-            · Day 8 Async Processing
+            · Document CRUD + Async Processing
           </span>
         </footer>
       </div>

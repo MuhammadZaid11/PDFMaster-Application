@@ -69,7 +69,7 @@ def retrieve_pdf_content(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         ) from exc
 
-    if record is None:
+    if record is None or record.deleted_at:
         raise AppError(
             code="DOCUMENT_NOT_FOUND",
             message="Document not found.",

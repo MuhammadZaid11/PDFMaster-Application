@@ -117,7 +117,7 @@ class JobService:
                 message="The requested document could not be read safely.",
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             ) from exc
-        if document is None:
+        if document is None or document.deleted_at:
             raise AppError(
                 code="DOCUMENT_NOT_FOUND",
                 message="Document not found.",
@@ -282,7 +282,7 @@ class JobService:
         try:
             self._ensure_not_cancelled(claimed.job_id)
             document = self._documents.get_by_id(claimed.document_id)
-            if document is None:
+            if document is None or document.deleted_at:
                 return self._mark_failed(claimed, "DOCUMENT_NOT_FOUND", "Document no longer exists.")
 
             latest = self._get_latest_version(claimed.document_id)

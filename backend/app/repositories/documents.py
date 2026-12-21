@@ -5,12 +5,15 @@ can replace the local JSON file store cleanly without modifying API routes or re
 """
 
 import json
+import logging
 import os
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Protocol
-from uuid import UUID
+from uuid import UUID, uuid4
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -25,6 +28,11 @@ class DocumentRecord:
     content_type: str
     upload_status: str
     created_at: str
+    title: str | None = None
+    description: str | None = None
+    is_starred: bool = False
+    updated_at: str | None = None
+    deleted_at: str | None = None
 
     @classmethod
     def create(
@@ -38,6 +46,11 @@ class DocumentRecord:
         content_type: str,
         upload_status: str,
         created_at: datetime,
+        title: str | None = None,
+        description: str | None = None,
+        is_starred: bool = False,
+        updated_at: datetime | None = None,
+        deleted_at: datetime | None = None,
     ) -> "DocumentRecord":
         return cls(
             document_id=str(UUID(document_id)),
@@ -48,6 +61,11 @@ class DocumentRecord:
             content_type=content_type,
             upload_status=upload_status,
             created_at=created_at.isoformat(),
+            title=title,
+            description=description,
+            is_starred=is_starred,
+            updated_at=(updated_at or created_at).isoformat(),
+            deleted_at=deleted_at.isoformat() if deleted_at else None,
         )
 
 
@@ -64,6 +82,10 @@ class DocumentMetadataRepository(Protocol):
 
     def get_by_id(self, document_id: str) -> DocumentRecord | None:
         """Return the document record for a canonical UUID, or None if not found."""
+        ...
+
+    def list_all(self) -> list[DocumentRecord]:
+        """Return every stored document metadata record."""
         ...
 
 
@@ -95,7 +117,7 @@ class JsonFileDocumentRepository:
         self._base_dir.mkdir(parents=True, exist_ok=True)
 
         final_path = self._resolve_safe_path(f"{safe_id}.json")
-        temp_path = self._resolve_safe_path(f"{safe_id}.json.part")
+        temp_path = self._resolve_safe_path(f"{safe_id}.{uuid4().hex}.json.part")
         payload = json.dumps(asdict(record), ensure_ascii=False).encode("utf-8")
 
         try:
@@ -123,19 +145,38 @@ class JsonFileDocumentRepository:
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise CorruptedMetadataError("Failed to read stored document metadata.") from exc
 
+        return self._parse_record(raw, safe_id)
+
+    def list_all(self) -> list[DocumentRecord]:
+        """Return all readable records, skipping individually corrupted files."""
+        if not self._base_dir.exists():
+            return []
+
+        records: list[DocumentRecord] = []
+        for path in sorted(self._base_dir.glob("*.json")):
+            if not path.is_file():
+                continue
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                record = self._parse_record(raw, path.stem)
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, CorruptedMetadataError):
+                logger.warning("Skipping unreadable document metadata file: %s", path.name)
+                continue
+            records.append(record)
+        return records
+
+    def _parse_record(self, raw: object, expected_id: str) -> DocumentRecord:
+        """Validate and convert raw JSON into a DocumentRecord."""
         if not isinstance(raw, dict):
             raise CorruptedMetadataError("Stored document metadata has an invalid structure.")
-
         try:
             record_id = str(UUID(str(raw["document_id"])))
             storage_key = str(raw["storage_key"])
-            if record_id != safe_id or storage_key != f"{safe_id}.pdf":
+            if record_id != expected_id or storage_key != f"{record_id}.pdf":
                 raise CorruptedMetadataError("Stored document metadata identity mismatch.")
-
             file_size = int(raw["file_size"])
             if file_size <= 0:
                 raise CorruptedMetadataError("Stored document metadata has an invalid file size.")
-
             return DocumentRecord(
                 document_id=record_id,
                 original_filename=str(raw["original_filename"]),
@@ -145,6 +186,13 @@ class JsonFileDocumentRepository:
                 content_type=str(raw["content_type"]),
                 upload_status=str(raw["upload_status"]),
                 created_at=str(raw["created_at"]),
+                title=(str(raw["title"]) if raw.get("title") is not None else None),
+                description=(
+                    str(raw["description"]) if raw.get("description") is not None else None
+                ),
+                is_starred=bool(raw.get("is_starred", False)),
+                updated_at=(str(raw["updated_at"]) if raw.get("updated_at") else None),
+                deleted_at=(str(raw["deleted_at"]) if raw.get("deleted_at") else None),
             )
         except CorruptedMetadataError:
             raise

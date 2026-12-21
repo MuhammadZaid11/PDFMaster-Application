@@ -3,7 +3,7 @@
 **Built with Muhammad Zaid** · [Portfolio](http://muhammadzaidportfolio.netlify.app/)
 
 Enterprise-grade, browser-based PDF editor inspired by Adobe Acrobat.  
-Current stage: **Day 8 Async Processing** (FastAPI backend + React/TypeScript/Vite shell + Celery page-operation worker). Authentication, database persistence, OCR, compression, redaction, and signing are **not implemented yet**.
+Current stage: **Document CRUD + Day 8 Async Processing** (FastAPI backend + React/TypeScript/Vite shell + Celery page-operation worker). Authentication, database persistence, OCR, compression, redaction, and signing are **not implemented yet**.
 
 ## Documentation
 
@@ -80,6 +80,15 @@ redis-cli ping
 Expected output: `PONG`.
 
 The worker applies the page plan with `pypdf` and writes a new immutable version under `storage/versions`. The original upload is never overwritten. `GET /api/v1/documents/{id}/content` streams the latest committed version.
+
+Document CRUD endpoints:
+
+- `POST /api/v1/documents/upload` — validates and stores the original PDF under a server-generated UUID.
+- `GET /api/v1/documents` — lists active documents; `?include_deleted=true` includes Trash.
+- `GET /api/v1/documents/{id}` — returns safe detail metadata (never storage keys or checksums).
+- `PATCH /api/v1/documents/{id}` — updates title, description, and star state only.
+- `DELETE /api/v1/documents/{id}` — soft-deletes a document; bytes and versions are retained.
+- `POST /api/v1/documents/{id}/restore` — restores a soft-deleted document.
 
 Async endpoints:
 

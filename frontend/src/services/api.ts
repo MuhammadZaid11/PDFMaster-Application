@@ -1,5 +1,9 @@
 import type { ApiErrorEnvelope, HealthResponse } from '../types/api';
-import type { DocumentUploadResponse } from '../types/document';
+import type {
+  DocumentResponse,
+  DocumentUpdateRequest,
+  DocumentUploadResponse,
+} from '../types/document';
 import type {
   JobCancelResponse,
   JobStatusResponse,
@@ -46,6 +50,13 @@ export class ApiError extends Error {
     this.code = code;
     this.requestId = requestId;
   }
+}
+
+/** Convert an unknown failure into a safe, user-facing message. */
+export function describeApiError(error: unknown, fallback: string): string {
+  if (error instanceof ApiError) return error.message;
+  if (error instanceof Error && error.message) return error.message;
+  return fallback;
 }
 
 function buildUrl(path: string): string {
@@ -438,6 +449,74 @@ export function getJobStatus(jobId: string, signal?: AbortSignal): Promise<JobSt
 export function cancelJob(jobId: string, signal?: AbortSignal): Promise<JobCancelResponse> {
   const cleanId = validateJobUuid(jobId, 'INVALID_JOB_ID', 'job identifier');
   return apiRequest<JobCancelResponse>(`/jobs/${encodeURIComponent(cleanId)}/cancel`, {
+    method: 'POST',
+    signal,
+  });
+}
+
+/** List active documents, or include soft-deleted documents for the trash view. */
+export function listDocuments(
+  options: { includeDeleted?: boolean; signal?: AbortSignal } = {},
+): Promise<DocumentResponse[]> {
+  const query = options.includeDeleted ? '?include_deleted=true' : '';
+  return apiGet<DocumentResponse[]>(`/documents${query}`, options.signal);
+}
+
+/** Fetch safe document detail without exposing storage keys or checksums. */
+export function getDocument(documentId: string, signal?: AbortSignal): Promise<DocumentResponse> {
+  const cleanId = validateJobUuid(
+    documentId,
+    'INVALID_DOCUMENT_ID',
+    'document identifier',
+  );
+  return apiGet<DocumentResponse>(`/documents/${encodeURIComponent(cleanId)}`, signal);
+}
+
+/** Update title, description, or star state. PDF bytes and versions stay immutable. */
+export function updateDocument(
+  documentId: string,
+  payload: DocumentUpdateRequest,
+  signal?: AbortSignal,
+): Promise<DocumentResponse> {
+  const cleanId = validateJobUuid(
+    documentId,
+    'INVALID_DOCUMENT_ID',
+    'document identifier',
+  );
+  return apiRequest<DocumentResponse>(`/documents/${encodeURIComponent(cleanId)}`, {
+    method: 'PATCH',
+    body: payload,
+    signal,
+  });
+}
+
+/** Soft-delete a document; original file and immutable versions are retained. */
+export function deleteDocument(
+  documentId: string,
+  signal?: AbortSignal,
+): Promise<DocumentResponse> {
+  const cleanId = validateJobUuid(
+    documentId,
+    'INVALID_DOCUMENT_ID',
+    'document identifier',
+  );
+  return apiRequest<DocumentResponse>(`/documents/${encodeURIComponent(cleanId)}`, {
+    method: 'DELETE',
+    signal,
+  });
+}
+
+/** Restore a soft-deleted document without changing its PDF bytes. */
+export function restoreDocument(
+  documentId: string,
+  signal?: AbortSignal,
+): Promise<DocumentResponse> {
+  const cleanId = validateJobUuid(
+    documentId,
+    'INVALID_DOCUMENT_ID',
+    'document identifier',
+  );
+  return apiRequest<DocumentResponse>(`/documents/${encodeURIComponent(cleanId)}/restore`, {
     method: 'POST',
     signal,
   });

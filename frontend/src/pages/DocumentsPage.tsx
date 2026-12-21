@@ -1,11 +1,12 @@
-import { useMemo, useRef, useState } from 'react';
+import { useMemo, useRef, useState, type FormEvent } from 'react';
 import { NavLink, useNavigate, useOutletContext } from 'react-router-dom';
 import { DocumentList } from '../components/DocumentList';
 import { EmptyState } from '../components/EmptyState';
 import { GridIcon, ListIcon, SlidersIcon, TrashIcon, UploadCloudIcon } from '../components/Icons';
 import { UploadDropzone } from '../components/UploadDropzone';
 import type { WorkspaceOutletContext } from '../layouts/AppLayout';
-import type { DocumentViewSection } from '../types/document';
+import { describeApiError } from '../services/api';
+import type { DocumentViewSection, PdfDocumentItem } from '../types/document';
 
 interface DocumentsPageProps {
   section: DocumentViewSection;
@@ -78,13 +79,28 @@ export function DocumentsPage({ section }: DocumentsPageProps) {
     displayMode,
     onDisplayModeChange,
     onToggleStar,
+    onUpdateMetadata,
+    onDeleteDocument,
+    onRestoreDocument,
     onDocumentUploaded,
+    onShowNotice,
+    documentsLoading,
+    documentsError,
+    pendingDocumentIds,
+    onRefreshDocuments,
   } = useOutletContext<WorkspaceOutletContext>();
 
   const navigate = useNavigate();
   const uploadInputRef = useRef<HTMLInputElement>(null);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [sortBy, setSortBy] = useState<SortKey>('recent');
+  const [dialog, setDialog] = useState<
+    | { type: 'rename'; doc: PdfDocumentItem; title: string; description: string }
+    | { type: 'delete'; doc: PdfDocumentItem }
+    | null
+  >(null);
+  const [dialogBusy, setDialogBusy] = useState(false);
+  const [dialogError, setDialogError] = useState<string | null>(null);
 
   const copy = SECTION_COPY[section];
 
@@ -116,6 +132,78 @@ export function DocumentsPage({ section }: DocumentsPageProps) {
       return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
     });
   }, [documents, section, searchQuery, statusFilter, sortBy]);
+
+  function closeDialog() {
+    if (dialogBusy) return;
+    setDialog(null);
+    setDialogError(null);
+  }
+
+  function openRename(doc: PdfDocumentItem) {
+    setDialogError(null);
+    setDialog({
+      type: 'rename',
+      doc,
+      title: doc.title,
+      description: doc.description ?? '',
+    });
+  }
+
+  function openDelete(doc: PdfDocumentItem) {
+    setDialogError(null);
+    setDialog({ type: 'delete', doc });
+  }
+
+  async function submitRename(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!dialog || dialog.type !== 'rename') return;
+
+    const title = dialog.title.trim();
+    if (!title) {
+      setDialogError('Enter a title before saving.');
+      return;
+    }
+
+    setDialogBusy(true);
+    setDialogError(null);
+    try {
+      await onUpdateMetadata(dialog.doc.id, {
+        title,
+        description: dialog.description.trim() || null,
+      });
+      setDialog(null);
+      onShowNotice(`Renamed "${dialog.doc.title}" to "${title}".`);
+    } catch (err: unknown) {
+      setDialogError(describeApiError(err, 'Unable to update this document.'));
+    } finally {
+      setDialogBusy(false);
+    }
+  }
+
+  async function submitDelete() {
+    if (!dialog || dialog.type !== 'delete') return;
+
+    setDialogBusy(true);
+    setDialogError(null);
+    try {
+      await onDeleteDocument(dialog.doc.id);
+      setDialog(null);
+      onShowNotice(`Moved "${dialog.doc.title}" to Trash.`);
+    } catch (err: unknown) {
+      setDialogError(describeApiError(err, 'Unable to delete this document.'));
+    } finally {
+      setDialogBusy(false);
+    }
+  }
+
+  async function handleRestore(doc: PdfDocumentItem) {
+    try {
+      await onRestoreDocument(doc.id);
+      onShowNotice(`Restored "${doc.title}".`);
+    } catch (err: unknown) {
+      onShowNotice(describeApiError(err, 'Unable to restore this document.'));
+    }
+  }
 
   return (
     <div className="page-stack">
@@ -227,7 +315,18 @@ export function DocumentsPage({ section }: DocumentsPageProps) {
           </div>
         </div>
 
-        {visibleDocuments.length === 0 ? (
+        {documentsLoading && documents.length === 0 ? (
+          <div className="library-state" role="status" aria-live="polite">
+            Loading documents from the API…
+          </div>
+        ) : documentsError && documents.length === 0 ? (
+          <div className="library-state library-state--error" role="alert">
+            <p>{documentsError}</p>
+            <button type="button" className="btn-secondary btn-sm" onClick={onRefreshDocuments}>
+              Retry
+            </button>
+          </div>
+        ) : visibleDocuments.length === 0 ? (
           <EmptyState
             title={searchQuery || statusFilter !== 'all' ? 'No matching documents' : copy.emptyTitle}
             description={
@@ -251,6 +350,10 @@ export function DocumentsPage({ section }: DocumentsPageProps) {
                 >
                   Clear Filter
                 </button>
+              ) : documentsError ? (
+                <button type="button" className="btn-secondary" onClick={onRefreshDocuments}>
+                  Retry
+                </button>
               ) : (
                 <NavLink to="/" className="btn-secondary">
                   Back to Dashboard
@@ -264,9 +367,126 @@ export function DocumentsPage({ section }: DocumentsPageProps) {
             displayMode={displayMode}
             onToggleStar={onToggleStar}
             onOpenDocument={(doc) => navigate(`/documents/${encodeURIComponent(doc.id)}`)}
+            onRename={section === 'trash' ? undefined : openRename}
+            onDelete={section === 'trash' ? undefined : openDelete}
+            onRestore={section === 'trash' ? handleRestore : undefined}
+            busyIds={pendingDocumentIds}
           />
         )}
       </section>
+
+      {dialog?.type === 'rename' && (
+        <div className="modal-backdrop" onMouseDown={closeDialog}>
+          <div
+            className="modal-card crud-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="rename-document-title"
+            onMouseDown={(event) => event.stopPropagation()}
+          >
+            <h2 id="rename-document-title">Rename document</h2>
+            <p>Only display metadata changes. PDF bytes and version history stay untouched.</p>
+            <form onSubmit={(event) => void submitRename(event)}>
+              <label className="form-field">
+                <span>Title</span>
+                <input
+                  className="form-input"
+                  value={dialog.title}
+                  maxLength={255}
+                  disabled={dialogBusy}
+                  onChange={(event) =>
+                    setDialog((current) =>
+                      current?.type === 'rename'
+                        ? { ...current, title: event.target.value }
+                        : current,
+                    )
+                  }
+                  autoFocus
+                />
+              </label>
+              <label className="form-field">
+                <span>Description (optional)</span>
+                <textarea
+                  className="form-input form-textarea"
+                  value={dialog.description}
+                  maxLength={1000}
+                  rows={3}
+                  disabled={dialogBusy}
+                  onChange={(event) =>
+                    setDialog((current) =>
+                      current?.type === 'rename'
+                        ? { ...current, description: event.target.value }
+                        : current,
+                    )
+                  }
+                />
+              </label>
+              {dialogError && (
+                <p className="form-error" role="alert">
+                  {dialogError}
+                </p>
+              )}
+              <div className="modal-card__actions">
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={dialogBusy}
+                  onClick={closeDialog}
+                >
+                  Cancel
+                </button>
+                <button type="submit" className="btn-primary" disabled={dialogBusy}>
+                  {dialogBusy ? 'Saving…' : 'Save changes'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {dialog?.type === 'delete' && (
+        <div className="modal-backdrop" onMouseDown={closeDialog}>
+          <div
+            className="modal-card"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="delete-document-title"
+            onMouseDown={(event) => event.stopPropagation()}
+          >
+            <div className="modal-card__icon" aria-hidden="true">
+              <TrashIcon width={22} height={22} />
+            </div>
+            <h2 id="delete-document-title">Move to Trash?</h2>
+            <p>
+              “{dialog.doc.title}” will disappear from your library. The original PDF and its
+              versions are retained and can be restored from Trash.
+            </p>
+            {dialogError && (
+              <p className="form-error" role="alert">
+                {dialogError}
+              </p>
+            )}
+            <div className="modal-card__actions">
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={dialogBusy}
+                onClick={closeDialog}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn-danger"
+                disabled={dialogBusy}
+                onClick={() => void submitDelete()}
+              >
+                {dialogBusy ? 'Moving…' : 'Move to Trash'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

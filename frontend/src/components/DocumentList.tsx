@@ -1,12 +1,26 @@
 import { formatFileSize, formatShortDate } from '../data/mockDocuments';
 import type { DocumentDisplayMode, PdfDocumentItem } from '../types/document';
-import { ArrowRightIcon, FileTextIcon, StarIcon, UsersIcon } from './Icons';
+import {
+  ArrowRightIcon,
+  FileTextIcon,
+  PencilIcon,
+  RotateCcwIcon,
+  StarIcon,
+  TrashIcon,
+  UsersIcon,
+} from './Icons';
+
+type DocumentAction = (doc: PdfDocumentItem) => void | Promise<void>;
 
 interface DocumentListProps {
   documents: PdfDocumentItem[];
   displayMode: DocumentDisplayMode;
-  onToggleStar: (id: string) => void;
+  onToggleStar: (id: string) => void | Promise<void>;
   onOpenDocument: (doc: PdfDocumentItem) => void;
+  onRename?: DocumentAction;
+  onDelete?: DocumentAction;
+  onRestore?: DocumentAction;
+  busyIds?: ReadonlySet<string>;
 }
 
 function StatusLabel({ status }: { status: PdfDocumentItem['status'] }) {
@@ -18,11 +32,94 @@ function StatusLabel({ status }: { status: PdfDocumentItem['status'] }) {
   return <span className={`doc-status doc-status--${status}`}>{labels[status]}</span>;
 }
 
+interface RowActionsProps {
+  doc: PdfDocumentItem;
+  onToggleStar: (id: string) => void | Promise<void>;
+  onRename?: DocumentAction;
+  onDelete?: DocumentAction;
+  onRestore?: DocumentAction;
+  isBusy: boolean;
+  includeStar?: boolean;
+}
+
+function RowActions({
+  doc,
+  onToggleStar,
+  onRename,
+  onDelete,
+  onRestore,
+  isBusy,
+  includeStar = true,
+}: RowActionsProps) {
+  if (isBusy) {
+    return <span className="doc-action-busy">Saving…</span>;
+  }
+
+  return (
+    <div className="doc-action-group">
+      {includeStar && !doc.isTrashed && (
+        <button
+          type="button"
+          className={`star-btn ${doc.isStarred ? 'star-btn--active' : ''}`}
+          onClick={() => void onToggleStar(doc.id)}
+          aria-label={doc.isStarred ? `Unstar ${doc.title}` : `Star ${doc.title}`}
+          aria-pressed={doc.isStarred}
+          title={doc.isStarred ? 'Remove star' : 'Star document'}
+        >
+          <StarIcon width={16} height={16} filled={doc.isStarred} />
+        </button>
+      )}
+      {doc.isTrashed ? (
+        onRestore && (
+          <button
+            type="button"
+            className="icon-action-btn"
+            onClick={() => void onRestore(doc)}
+            aria-label={`Restore ${doc.title}`}
+            title="Restore document"
+          >
+            <RotateCcwIcon width={16} height={16} />
+          </button>
+        )
+      ) : (
+        <>
+          {onRename && (
+            <button
+              type="button"
+              className="icon-action-btn"
+              onClick={() => onRename(doc)}
+              aria-label={`Rename ${doc.title}`}
+              title="Rename document"
+            >
+              <PencilIcon width={16} height={16} />
+            </button>
+          )}
+          {onDelete && (
+            <button
+              type="button"
+              className="icon-action-btn icon-action-btn--danger"
+              onClick={() => onDelete(doc)}
+              aria-label={`Move ${doc.title} to trash`}
+              title="Move to trash"
+            >
+              <TrashIcon width={16} height={16} />
+            </button>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
 export function DocumentList({
   documents,
   displayMode,
   onToggleStar,
   onOpenDocument,
+  onRename,
+  onDelete,
+  onRestore,
+  busyIds,
 }: DocumentListProps) {
   if (displayMode === 'table') {
     return (
@@ -79,17 +176,14 @@ export function DocumentList({
                 <td>{formatFileSize(doc.sizeBytes)}</td>
                 <td>{formatShortDate(doc.updatedAt)}</td>
                 <td className="col-actions">
-                  <button
-                    type="button"
-                    className={`star-btn ${doc.isStarred ? 'star-btn--active' : ''}`}
-                    onClick={() => onToggleStar(doc.id)}
-                    aria-label={
-                      doc.isStarred ? `Unstar ${doc.title}` : `Star ${doc.title}`
-                    }
-                    aria-pressed={doc.isStarred}
-                  >
-                    <StarIcon width={16} height={16} filled={doc.isStarred} />
-                  </button>
+                  <RowActions
+                    doc={doc}
+                    onToggleStar={onToggleStar}
+                    onRename={onRename}
+                    onDelete={onDelete}
+                    onRestore={onRestore}
+                    isBusy={busyIds?.has(doc.id) ?? false}
+                  />
                 </td>
               </tr>
             ))}
@@ -120,15 +214,17 @@ export function DocumentList({
               Open
               <ArrowRightIcon width={14} height={14} />
             </button>
-            <button
-              type="button"
-              className={`star-btn ${doc.isStarred ? 'star-btn--active' : ''}`}
-              onClick={() => onToggleStar(doc.id)}
-              aria-label={doc.isStarred ? `Unstar ${doc.title}` : `Star ${doc.title}`}
-              aria-pressed={doc.isStarred}
-            >
-              <StarIcon width={16} height={16} filled={doc.isStarred} />
-            </button>
+            {!doc.isTrashed && !(busyIds?.has(doc.id) ?? false) && (
+              <button
+                type="button"
+                className={`star-btn ${doc.isStarred ? 'star-btn--active' : ''}`}
+                onClick={() => void onToggleStar(doc.id)}
+                aria-label={doc.isStarred ? `Unstar ${doc.title}` : `Star ${doc.title}`}
+                aria-pressed={doc.isStarred}
+              >
+                <StarIcon width={16} height={16} filled={doc.isStarred} />
+              </button>
+            )}
           </div>
 
           <div className="doc-card__body">
@@ -154,17 +250,22 @@ export function DocumentList({
             </div>
 
             <div className="doc-card__meta">
-              <span>
-                {doc.pageCount === null
-                  ? 'Pages pending'
-                  : `${doc.pageCount} pages`}
-              </span>
+              <span>{doc.pageCount === null ? 'Pages pending' : `${doc.pageCount} pages`}</span>
               <span>·</span>
               <span>{formatFileSize(doc.sizeBytes)}</span>
               <span>·</span>
               <span>{doc.folderName}</span>
             </div>
             <p className="doc-card__date">Updated {formatShortDate(doc.updatedAt)}</p>
+            <RowActions
+              doc={doc}
+              onToggleStar={onToggleStar}
+              onRename={onRename}
+              onDelete={onDelete}
+              onRestore={onRestore}
+              isBusy={busyIds?.has(doc.id) ?? false}
+              includeStar={false}
+            />
           </div>
         </article>
       ))}
