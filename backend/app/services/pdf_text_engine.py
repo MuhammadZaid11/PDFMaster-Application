@@ -19,6 +19,7 @@ from reportlab.lib.utils import simpleSplit
 from reportlab.pdfgen import canvas
 
 from app.services.pdf_engine import PdfEngineError, _open_reader
+from app.services.pdf_fonts import FONT_FAMILIES, TEXT_ALIGNMENTS, resolve_base_font
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +42,8 @@ class TextEditResult:
     output_bytes: bytes
     page_count: int
     applied_operations: int
-    covered_regions: int
+    covered_regions: int = 0
+    replaced_occurrences: int = 0
 
 
 def validate_text_operations(operations: Any, *, page_count: int) -> list[dict[str, Any]]:
@@ -85,7 +87,9 @@ def validate_text_operations(operations: Any, *, page_count: int) -> list[dict[s
         if not 0 <= x <= MAX_COORDINATE or not 0 <= y <= MAX_COORDINATE:
             raise TextEditError("INVALID_TEXT_POSITION", f"Text edit {index} is outside the page.")
 
-        font_size = raw.get("font_size", 12)
+        font_size = raw.get("font_size")
+        if font_size is None:
+            font_size = 12
         if not isinstance(font_size, (int, float)) or isinstance(font_size, bool):
             raise TextEditError("INVALID_FONT_SIZE", f"Text edit {index} has an invalid font size.")
         font_size = float(font_size)
@@ -95,11 +99,33 @@ def validate_text_operations(operations: Any, *, page_count: int) -> list[dict[s
                 f"Font size must be between {MIN_FONT_SIZE} and {MAX_FONT_SIZE}.",
             )
 
-        color = raw.get("color", "#111827")
+        color = raw.get("color")
+        if color is None:
+            color = "#111827"
         if not isinstance(color, str) or not _HEX_COLOR_RE.fullmatch(color):
             raise TextEditError("INVALID_TEXT_COLOR", f"Text edit {index} has an invalid color.")
 
-        max_width = raw.get("max_width", 320)
+        font_family = raw.get("font_family") or "Helvetica"
+        if font_family not in FONT_FAMILIES:
+            raise TextEditError(
+                "INVALID_FONT_FAMILY",
+                f"Text edit {index} uses an unsupported font family.",
+            )
+
+        align = raw.get("align") or "left"
+        if align not in TEXT_ALIGNMENTS:
+            raise TextEditError("INVALID_ALIGNMENT", f"Text edit {index} has an invalid alignment.")
+
+        bold = raw.get("bold")
+        italic = raw.get("italic")
+        bold = False if bold is None else bold
+        italic = False if italic is None else italic
+        if not isinstance(bold, bool) or not isinstance(italic, bool):
+            raise TextEditError("INVALID_FONT_STYLE", f"Text edit {index} has invalid style flags.")
+
+        max_width = raw.get("max_width")
+        if max_width is None:
+            max_width = 320
         if not isinstance(max_width, (int, float)) or isinstance(max_width, bool):
             raise TextEditError("INVALID_TEXT_WIDTH", f"Text edit {index} has an invalid width.")
         max_width = float(max_width)
@@ -114,8 +140,12 @@ def validate_text_operations(operations: Any, *, page_count: int) -> list[dict[s
                 "text": text,
                 "font_size": font_size,
                 "color": color,
+                "font_family": font_family,
+                "bold": bold,
+                "italic": italic,
+                "align": align,
                 "max_width": max_width,
-                "cover": bool(raw.get("cover", True)),
+                "cover": True if raw.get("cover") is None else bool(raw["cover"]),
             }
         )
 
@@ -146,7 +176,12 @@ def apply_text_operations(
         if op["x"] + 2 > width or op["y"] + 2 > height:
             raise TextEditError("INVALID_TEXT_POSITION", "A text edit is outside the page bounds.")
 
-        lines = _split_lines(op["text"], op["font_size"], op["max_width"])
+        base_font = resolve_base_font(
+            op["font_family"],
+            bold=op["bold"],
+            italic=op["italic"],
+        )
+        lines = _split_lines(op["text"], op["font_size"], op["max_width"], base_font)
         line_height = op["font_size"] * 1.25
         text_height = line_height * len(lines)
         if op["y"] + text_height > height:
@@ -165,10 +200,15 @@ def apply_text_operations(
             covered += 1
 
         overlay.setFillColor(HexColor(op["color"]))
-        overlay.setFont("Helvetica", op["font_size"])
+        overlay.setFont(base_font, op["font_size"])
         baseline = op["y"] + (len(lines) - 1) * line_height
         for line in lines:
-            overlay.drawString(op["x"], baseline, line)
+            if op["align"] == "center":
+                overlay.drawCentredString(op["x"] + op["max_width"] / 2, baseline, line)
+            elif op["align"] == "right":
+                overlay.drawRightString(op["x"] + op["max_width"], baseline, line)
+            else:
+                overlay.drawString(op["x"], baseline, line)
             baseline -= line_height
         overlay.save()
         buffer.seek(0)
@@ -187,13 +227,18 @@ def apply_text_operations(
     )
 
 
-def _split_lines(text: str, font_size: float, max_width: float) -> list[str]:
+def _split_lines(
+    text: str,
+    font_size: float,
+    max_width: float,
+    base_font: str = "Helvetica",
+) -> list[str]:
     lines: list[str] = []
     for paragraph in text.splitlines() or [""]:
         if not paragraph.strip():
             lines.append("")
             continue
-        lines.extend(simpleSplit(paragraph, "Helvetica", font_size, max_width))
+        lines.extend(simpleSplit(paragraph, base_font, font_size, max_width))
     return lines or [""]
 
 

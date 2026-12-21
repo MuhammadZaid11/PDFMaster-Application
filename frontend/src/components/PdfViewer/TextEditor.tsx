@@ -15,25 +15,25 @@ import type {
   JobStatusResponse,
   PageOperationsAccepted,
 } from '../../types/pageOperations';
-import type { TextEditOperation, TextEditsRequest } from '../../types/textEdits';
+import type {
+  TextEditDraft,
+  TextEditMode,
+  TextEditsRequest,
+  TextEditOperation,
+} from '../../types/textEdits';
 import {
   AlertCircleIcon,
   ArrowLeftIcon,
-  CloseIcon,
-  GripVerticalIcon,
+  CrosshairIcon,
   SaveIcon,
   TypeIcon,
   UndoIcon,
 } from '../Icons';
 import { PdfCanvasPage } from './PdfCanvasPage';
 import { PdfToolbar } from './PdfToolbar';
+import { TextEditBox } from './TextEditBox';
 
 type PlanStatus = 'idle' | 'saving' | 'success' | 'error';
-
-interface Draft extends TextEditOperation {
-  /** Stable React key; never sent to the API. */
-  id: string;
-}
 
 interface PageSize {
   width: number;
@@ -111,21 +111,57 @@ function describeJobStatus(job: JobStatusResponse): string {
   return `Job status: ${job.status}.`;
 }
 
-function toOperation(draft: Draft): TextEditOperation {
+function createDraft(page: number, x: number, y: number, pageSize: PageSize): TextEditDraft {
   return {
+    id: createDraftId(),
+    page,
+    text: '',
+    x,
+    y,
+    find: '',
+    occurrence: 1,
+    replace_all: false,
+    font_family: 'Helvetica',
+    font_size: 12,
+    color: '#111827',
+    bold: false,
+    italic: false,
+    align: 'left',
+    max_width: clamp(pageSize.width - x - 12, 40, 2000),
+    cover: true,
+  };
+}
+
+function toOperation(draft: TextEditDraft, mode: TextEditMode): TextEditOperation {
+  const base: TextEditOperation = {
     page: draft.page,
     text: draft.text,
-    x: draft.x,
-    y: draft.y,
+    font_family: draft.font_family,
     font_size: draft.font_size,
     color: draft.color,
+    bold: draft.bold,
+    italic: draft.italic,
+    align: draft.align,
+  };
+  if (mode === 'inplace') {
+    return {
+      ...base,
+      find: draft.find,
+      occurrence: draft.occurrence,
+      replace_all: draft.replace_all,
+    };
+  }
+  return {
+    ...base,
+    x: draft.x,
+    y: draft.y,
     max_width: draft.max_width,
     cover: draft.cover,
   };
 }
 
-function planSignature(drafts: Draft[]): string {
-  return JSON.stringify(drafts.map(toOperation));
+function planSignature(drafts: TextEditDraft[], mode: TextEditMode): string {
+  return JSON.stringify(drafts.map((draft) => toOperation(draft, mode)));
 }
 
 export interface TextEditorProps {
@@ -135,18 +171,19 @@ export interface TextEditorProps {
 }
 
 /**
- * Overlay text editor for one PDF page at a time.
+ * Professional text editor with two real engines:
  *
- * Native PDF content streams are not rewritten in place. Each edit is a
- * deterministic, server-side overlay: with `cover` enabled the target region
- * is whitened and new Helvetica text is drawn on top. Every save commits a new
- * immutable version; failures keep the local plan and never touch the original.
+ * - Overlay draws styled text on top of the page.
+ * - In-place rewrites matched text operators in the PDF content stream and
+ *   commits a new immutable version. Unsupported PDFs fail honestly.
  */
 export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
   const { pdfDoc, loading, error, reload } = usePdfDocument(documentId);
   const [renderDoc, setRenderDoc] = useState<PDFDocumentProxy | null>(null);
-  const [drafts, setDrafts] = useState<Draft[]>([]);
-  const [baseline, setBaseline] = useState<Draft[]>([]);
+  const [mode, setMode] = useState<TextEditMode>('overlay');
+  const [picking, setPicking] = useState(false);
+  const [drafts, setDrafts] = useState<TextEditDraft[]>([]);
+  const [baseline, setBaseline] = useState<TextEditDraft[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [pageNumber, setPageNumber] = useState(1);
   const [pageSize, setPageSize] = useState<PageSize>({ width: 612, height: 792 });
@@ -227,8 +264,8 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
   useEffect(() => () => saveControllerRef.current?.abort(), []);
 
   const isDirty = useMemo(
-    () => planSignature(drafts) !== planSignature(baseline),
-    [drafts, baseline],
+    () => planSignature(drafts, mode) !== planSignature(baseline, mode),
+    [drafts, baseline, mode],
   );
   const currentDrafts = useMemo(
     () => drafts.filter((draft) => draft.page === pageNumber),
@@ -243,6 +280,26 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
     setErrorCode(null);
     setCancelRequested(false);
   }, []);
+
+  const markError = useCallback((code: string, detail: string) => {
+    setStatus('error');
+    setProgress(0);
+    setErrorCode(code);
+    setMessage(`${detail} Your text edits are preserved locally and the original PDF was not modified.`);
+  }, []);
+
+  const handleModeChange = useCallback(
+    (nextMode: TextEditMode) => {
+      if (busy || nextMode === mode) return;
+      setMode(nextMode);
+      setPicking(nextMode === 'inplace');
+      setDrafts([]);
+      setBaseline([]);
+      setSelectedId(null);
+      clearFeedback();
+    },
+    [busy, clearFeedback, mode],
+  );
 
   const handlePageChange = useCallback(
     (nextPage: number) => {
@@ -272,6 +329,59 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
     });
   }, [displayScale]);
 
+  const pickTextAt = useCallback(
+    async (pdfX: number, pdfY: number) => {
+      if (!renderDoc) return;
+      try {
+        const page = await renderDoc.getPage(pageNumber);
+        const content = await page.getTextContent();
+        let best: { str: string; x: number; y: number; width: number; size: number } | null = null;
+        let bestDistance = Number.POSITIVE_INFINITY;
+
+        for (const item of content.items) {
+          if (!('str' in item) || !item.str.trim()) continue;
+          const transform = item.transform;
+          const x = transform[4];
+          const y = transform[5];
+          const width = item.width || 0;
+          const height = item.height || 0;
+          const distance = (x + width / 2 - pdfX) ** 2 + (y + height / 2 - pdfY) ** 2;
+          if (distance < bestDistance) {
+            bestDistance = distance;
+            best = {
+              str: item.str.trim(),
+              x,
+              y,
+              width,
+              size: clamp(Math.hypot(transform[2], transform[3]) || 12, 4, 96),
+            };
+          }
+        }
+
+        if (!best || bestDistance > 60 ** 2) {
+          markError(
+            'NO_TEXT_UNDER_CURSOR',
+            'No selectable text was found near that point. Scanned pages cannot be rewritten in place.',
+          );
+          return;
+        }
+
+        clearFeedback();
+        const draft = createDraft(pageNumber, best.x, best.y, pageSize);
+        draft.find = best.str;
+        draft.text = best.str;
+        draft.font_size = best.size;
+        draft.max_width = clamp(best.width + 40, 40, 2000);
+        draft.cover = false;
+        setDrafts((previous) => [...previous, draft]);
+        setSelectedId(draft.id);
+      } catch {
+        markError('TEXT_PICK_FAILED', 'This page could not be inspected for selectable text.');
+      }
+    },
+    [clearFeedback, markError, pageNumber, pageSize, renderDoc],
+  );
+
   const handleLayerClick = useCallback(
     (event: ReactMouseEvent<HTMLDivElement>) => {
       if (busy) return;
@@ -282,27 +392,22 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
       const fractionY = clamp((event.clientY - rect.top) / rect.height, 0, 1);
       const x = clamp(fractionX * pageSize.width, 4, Math.max(4, pageSize.width - 24));
       const y = clamp((1 - fractionY) * pageSize.height, 16, pageSize.height);
-      const draft: Draft = {
-        id: createDraftId(),
-        page: pageNumber,
-        text: '',
-        x,
-        y,
-        font_size: 12,
-        color: '#111827',
-        max_width: clamp(pageSize.width - x - 12, 40, 2000),
-        cover: true,
-      };
+
+      if (mode === 'inplace' && picking) {
+        void pickTextAt(x, y);
+        return;
+      }
 
       clearFeedback();
+      const draft = createDraft(pageNumber, x, y, pageSize);
       setDrafts((previous) => [...previous, draft]);
       setSelectedId(draft.id);
     },
-    [busy, clearFeedback, pageNumber, pageSize],
+    [busy, clearFeedback, mode, pageNumber, pageSize, pickTextAt, picking],
   );
 
   const updateDraft = useCallback(
-    (id: string, patch: Partial<Draft>) => {
+    (id: string, patch: Partial<TextEditDraft>) => {
       if (busy) return;
       clearFeedback();
       setDrafts((previous) =>
@@ -323,8 +428,8 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
   );
 
   const handleDragStart = useCallback(
-    (event: ReactPointerEvent<HTMLSpanElement>, draft: Draft) => {
-      if (busy || !layerRef.current) return;
+    (event: ReactPointerEvent<HTMLSpanElement>, draft: TextEditDraft) => {
+      if (busy || mode !== 'overlay' || !layerRef.current) return;
       event.stopPropagation();
       event.currentTarget.setPointerCapture(event.pointerId);
       dragRef.current = {
@@ -337,7 +442,7 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
       };
       setSelectedId(draft.id);
     },
-    [busy],
+    [busy, mode],
   );
 
   const handleDragMove = useCallback(
@@ -372,28 +477,42 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
     setErrorCode(null);
   }, [baseline, busy]);
 
-  const markError = useCallback((code: string, detail: string) => {
-    setStatus('error');
-    setProgress(0);
-    setErrorCode(code);
-    setMessage(`${detail} Your text edits are preserved locally and the original PDF was not modified.`);
-  }, []);
-
   const handleSave = useCallback(async () => {
     if (!renderDoc || !isDirty || savingRef.current || jobId) return;
 
     const operations = drafts
-      .filter((draft) => draft.text.trim().length > 0)
-      .map(toOperation);
+      .filter((draft) =>
+        mode === 'inplace'
+          ? draft.text.trim().length > 0 && draft.find.trim().length > 0
+          : draft.text.trim().length > 0,
+      )
+      .map((draft) => toOperation(draft, mode));
 
     if (operations.length === 0) {
-      markError('EMPTY_TEXT_PLAN', 'Add text to at least one box before saving.');
+      markError(
+        'EMPTY_TEXT_PLAN',
+        mode === 'inplace'
+          ? 'Pick source text and enter a replacement before saving.'
+          : 'Add text to at least one box before saving.',
+      );
       return;
     }
-    if (operations.some((operation) => /[^\x00-\xFF]/.test(operation.text))) {
+    if (mode === 'inplace' && operations.some((operation) => !operation.find?.trim())) {
+      markError('FIND_TEXT_REQUIRED', 'Every in-place edit needs its source text.');
+      return;
+    }
+    if (mode === 'inplace' && new Set(operations.map((item) => item.find?.trim())).size !== operations.length) {
+      markError('AMBIGUOUS_TEXT_EDIT', 'Use one edit per exact source text.');
+      return;
+    }
+    if (
+      operations.some(
+        (operation) => /[^\x00-\xFF]/.test(operation.text) || /[^\x00-\xFF]/.test(operation.find ?? ''),
+      )
+    ) {
       markError(
         'UNSUPPORTED_TEXT_CHARACTER',
-        'The built-in PDF font supports Latin letters, numbers, and common punctuation only.',
+        'Built-in PDF fonts support Latin letters, numbers, and common punctuation only.',
       );
       return;
     }
@@ -402,7 +521,7 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
     const controller = new AbortController();
     saveControllerRef.current = controller;
     const idempotencyKey = createIdempotencyKey();
-    const payload: TextEditsRequest = { operations };
+    const payload: TextEditsRequest = { mode, operations };
 
     setStatus('saving');
     setProgress(20);
@@ -490,7 +609,7 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
       savingRef.current = false;
       saveControllerRef.current = null;
     }
-  }, [drafts, documentId, isDirty, jobId, markError, reload, renderDoc]);
+  }, [drafts, documentId, isDirty, jobId, markError, mode, reload, renderDoc]);
 
   const handleCancelJob = useCallback(async () => {
     if (!jobId || cancelRequested) return;
@@ -516,7 +635,6 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
       onClick={() => void handleCancelJob()}
       disabled={cancelRequested}
     >
-      <CloseIcon width={14} height={14} />
       {cancelRequested ? 'Cancelling…' : 'Cancel job'}
     </button>
   ) : null;
@@ -619,19 +737,63 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
       </header>
 
       <div className="text-editor-toolbar">
+        <div className="text-editor-mode-switch" role="group" aria-label="Text edit mode">
+          <button
+            type="button"
+            className={mode === 'overlay' ? 'is-active' : ''}
+            onClick={() => handleModeChange('overlay')}
+            disabled={busy}
+            aria-pressed={mode === 'overlay'}
+          >
+            <TypeIcon width={15} height={15} />
+            Overlay
+          </button>
+          <button
+            type="button"
+            className={mode === 'inplace' ? 'is-active' : ''}
+            onClick={() => handleModeChange('inplace')}
+            disabled={busy}
+            aria-pressed={mode === 'inplace'}
+          >
+            Replace existing
+          </button>
+        </div>
+
+        {mode === 'inplace' && (
+          <button
+            type="button"
+            className={`btn-secondary btn-sm btn-with-icon ${picking ? 'is-active' : ''}`}
+            onClick={() => setPicking((previous) => !previous)}
+            disabled={busy}
+            aria-pressed={picking}
+            title="Click existing PDF text to select it for replacement"
+          >
+            <CrosshairIcon width={15} height={15} />
+            {picking ? 'Pick text: on' : 'Pick text: off'}
+          </button>
+        )}
+
         <span className="text-editor-toolbar__hint">
-          <TypeIcon width={16} height={16} />
-          Click the page to add a text box. Drag its handle to move it.
+          {mode === 'inplace'
+            ? 'Pick text, edit the replacement, then choose font, style, color and alignment.'
+            : 'Click the page to add a styled text box. Drag its handle to move it.'}
         </span>
-        <span className="text-editor-toolbar__count">
-          {currentDrafts.length} on this page
-        </span>
+        <span className="text-editor-toolbar__count">{currentDrafts.length} on this page</span>
       </div>
 
       <p className="organizer-hint">
-        Text is drawn as a safe overlay on a new PDF version. Enable <strong>Cover</strong> to hide
-        the old text beneath your box. The original upload is never overwritten; failed saves keep
-        this local edit plan.
+        {mode === 'inplace' ? (
+          <>
+            <strong>Replace existing</strong> rewrites matched text operators in a new immutable
+            PDF version. It works on text-based PDFs with Latin text; scanned or complex pages fail
+            with a clear error instead of pretending success.
+          </>
+        ) : (
+          <>
+            <strong>Overlay</strong> draws on top of the page. Enable <strong>Cover</strong> to hide
+            the old text beneath your box. The original upload is never overwritten.
+          </>
+        )}
       </p>
 
       {status === 'saving' && (
@@ -694,91 +856,29 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
         >
           <div
             ref={layerRef}
-            className="text-edit-layer"
+            className={`text-edit-layer ${mode === 'inplace' && picking ? 'text-edit-layer--pick' : ''}`}
             onClick={handleLayerClick}
             role="presentation"
             aria-hidden="true"
           />
           {currentDrafts.map((draft, index) => (
-            <div
+            <TextEditBox
               key={draft.id}
-              className={`text-edit-box ${selectedId === draft.id ? 'text-edit-box--active' : ''}`}
-              style={{
-                left: `${(draft.x / pageSize.width) * 100}%`,
-                top: `${((pageSize.height - draft.y) / pageSize.height) * 100}%`,
-                fontSize: `${clamp(draft.font_size * displayScale, 8, 96)}px`,
-                color: draft.color,
-              }}
-              onMouseDown={(event) => event.stopPropagation()}
-            >
-              <div className="text-edit-box__handle">
-                <span
-                  className="text-edit-box__drag"
-                  onPointerDown={(event) => handleDragStart(event, draft)}
-                  onPointerMove={handleDragMove}
-                  onPointerUp={handleDragEnd}
-                  onPointerCancel={handleDragEnd}
-                  title="Drag to move"
-                >
-                  <GripVerticalIcon width={13} height={13} />
-                  Text {index + 1}
-                </span>
-                <button
-                  type="button"
-                  className="text-edit-box__remove"
-                  onClick={() => handleRemoveDraft(draft.id)}
-                  disabled={busy}
-                  aria-label={`Remove text edit ${index + 1}`}
-                >
-                  <CloseIcon width={13} height={13} />
-                </button>
-              </div>
-
-              <textarea
-                className="text-edit-box__input"
-                value={draft.text}
-                rows={Math.max(1, Math.min(6, Math.ceil(draft.text.length / 28) || 1))}
-                placeholder="Type replacement text…"
-                onChange={(event) => updateDraft(draft.id, { text: event.target.value })}
-                onFocus={() => setSelectedId(draft.id)}
-                disabled={busy}
-                aria-label={`Text for edit ${index + 1}`}
-              />
-
-              <div className="text-edit-box__controls">
-                <label>
-                  Size
-                  <input
-                    type="number"
-                    min={4}
-                    max={96}
-                    value={draft.font_size}
-                    onChange={(event) =>
-                      updateDraft(draft.id, { font_size: Number(event.target.value) || 12 })
-                    }
-                    disabled={busy}
-                  />
-                </label>
-                <label>
-                  Color
-                  <input
-                    type="color"
-                    value={draft.color}
-                    onChange={(event) => updateDraft(draft.id, { color: event.target.value })}
-                    disabled={busy}
-                  />
-                </label>
-                <label className="text-edit-box__cover">
-                  <input
-                    type="checkbox"
-                    checked={draft.cover}
-                    onChange={(event) => updateDraft(draft.id, { cover: event.target.checked })}
-                    disabled={busy}
-                  />
-                  Cover
-                </label>
-              </div>
-            </div>
+              draft={draft}
+              index={index}
+              active={selectedId === draft.id}
+              mode={mode}
+              pageSize={pageSize}
+              displayScale={displayScale}
+              busy={busy}
+              canDrag={mode === 'overlay'}
+              onSelect={() => setSelectedId(draft.id)}
+              onChange={(patch) => updateDraft(draft.id, patch)}
+              onRemove={() => handleRemoveDraft(draft.id)}
+              onDragStart={handleDragStart}
+              onDragMove={handleDragMove}
+              onDragEnd={handleDragEnd}
+            />
           ))}
         </PdfCanvasPage>
       </div>
@@ -786,7 +886,11 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
       {currentDrafts.length === 0 && (
         <div className="text-editor-empty" role="status">
           <TypeIcon width={22} height={22} />
-          <span>Click anywhere on the page to place your first text edit.</span>
+          <span>
+            {mode === 'inplace'
+              ? 'Enable Pick text, then click the existing text you want to replace.'
+              : 'Click anywhere on the page to place your first text edit.'}
+          </span>
         </div>
       )}
     </section>

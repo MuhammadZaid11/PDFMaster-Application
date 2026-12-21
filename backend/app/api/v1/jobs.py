@@ -90,10 +90,11 @@ def submit_text_edits(
     service: JobService = Depends(get_job_service),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> TextEditsAccepted:
-    """Persist and dispatch an overlay text-edit job for an existing document."""
+    """Persist and dispatch a text-edit job for an existing document."""
     job = service.enqueue_text_edits(
         str(document_id),
         operations=[item.model_dump() for item in payload.operations],
+        mode=payload.mode,
         expected_base_version_id=payload.expected_base_version_id,
         idempotency_key=idempotency_key,
         request_id=getattr(request.state, "request_id", None),

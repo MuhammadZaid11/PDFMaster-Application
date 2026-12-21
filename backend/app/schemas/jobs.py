@@ -32,21 +32,41 @@ class PageOperationsRequest(BaseModel):
 
 
 class TextEditOperationIn(BaseModel):
-    """One overlay text edit in PDF points, measured from the bottom-left corner."""
+    """One text edit. Overlay uses x/y; in-place uses `find` to locate source text."""
 
     page: int = Field(ge=1, description="1-based page number in the current version.")
-    text: str = Field(description="Text to draw. Optional line breaks are supported.")
-    x: float = Field(description="Left edge in PDF points from the page's left side.")
-    y: float = Field(description="Baseline in PDF points from the page's bottom side.")
-    font_size: float = Field(default=12, description="Helvetica font size in PDF points.")
-    color: str = Field(default="#111827", description="Hex text color, e.g. #111827.")
-    max_width: float = Field(default=320, description="Wrap and cover width in PDF points.")
-    cover: bool = Field(default=True, description="Cover the region with white before drawing.")
+    text: str = Field(description="New text to draw or substitute.")
+    x: float | None = Field(default=None, description="Overlay left edge in PDF points.")
+    y: float | None = Field(default=None, description="Overlay baseline in PDF points.")
+    find: str | None = Field(default=None, description="Exact existing text to replace in place.")
+    occurrence: int = Field(default=1, ge=1, description="Which matching occurrence to replace.")
+    replace_all: bool = Field(default=False, description="Replace every exact match on the page.")
+    font_size: float | None = Field(default=None, description="Font size in PDF points.")
+    color: str | None = Field(default=None, description="Hex text color, e.g. #111827.")
+    font_family: Literal["Helvetica", "Times", "Courier"] | None = Field(
+        default=None,
+        description="Built-in PDF font family. Omit to keep the original font in in-place mode.",
+    )
+    bold: bool | None = Field(default=None, description="Bold style; omit to keep the original.")
+    italic: bool | None = Field(default=None, description="Italic style; omit to keep the original.")
+    align: Literal["left", "center", "right"] | None = Field(
+        default=None,
+        description="Text alignment inside its region. Omit to keep the original in in-place mode.",
+    )
+    max_width: float | None = Field(default=None, description="Overlay wrap/cover width in points.")
+    cover: bool | None = Field(
+        default=None,
+        description="Overlay only: whiten the target region before drawing.",
+    )
 
 
 class TextEditsRequest(BaseModel):
-    """Overlay text plan. Existing bytes stay intact until a new version is committed."""
+    """Text plan. The original upload is never overwritten; a new version is committed."""
 
+    mode: Literal["overlay", "inplace"] = Field(
+        default="overlay",
+        description="Overlay draws on top; inplace rewrites matched text operators.",
+    )
     operations: list[TextEditOperationIn] = Field(min_length=1, max_length=100)
     expected_base_version_id: str | None = Field(
         default=None,

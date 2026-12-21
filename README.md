@@ -85,9 +85,12 @@ redis-cli ping
 
 Expected output: `PONG`.
 
-The worker applies page plans with `pypdf` and overlay text edits with `reportlab`, then writes a new immutable version under `storage/versions`. The original upload is never overwritten. `GET /api/v1/documents/{id}/content` streams the latest committed version.
+The worker applies page plans with `pypdf`, draws overlay text with `reportlab`, and rewrites simple text operators in place with `pypdf` `ContentStream`. Every successful job writes a new immutable version under `storage/versions`. The original upload is never overwritten. `GET /api/v1/documents/{id}/content` streams the latest committed version.
 
-Text editing is an R1 overlay MVP: the built-in Helvetica font supports Latin text; with `cover: true` the target region is whitened before new text is drawn. Arbitrary in-place rewriting of existing PDF content streams is **not** implemented.
+Text editing has two real modes:
+
+- `overlay` draws styled text on top of the page. With `cover: true`, the target region is whitened first.
+- `inplace` rewrites matched text operators in the PDF content stream. It supports exact single-line matches, occurrence/replace-all, Helvetica/Times/Courier families, bold, italic, RGB presets, and left/center/right alignment inside the edited region. It is intentionally limited to readable, text-based PDFs using built-in Latin fonts; scanned pages, complex text layouts, and unsupported characters fail with safe errors instead of claiming success.
 
 Document CRUD endpoints:
 
@@ -101,11 +104,11 @@ Document CRUD endpoints:
 Async endpoints:
 
 - `POST /api/v1/documents/{id}/page-ops` — accepts a page plan and returns a `202` job id.
-- `POST /api/v1/documents/{id}/text-edit` — accepts an overlay text plan and returns a `202` job id.
+- `POST /api/v1/documents/{id}/text-edit` — accepts an `overlay` or `inplace` text plan and returns a `202` job id.
 - `GET /api/v1/jobs/{job_id}` — polls status, progress, safe error codes, and commit metadata.
 - `POST /api/v1/jobs/{job_id}/cancel` — cancels a queued job or requests cooperative cancellation of a running job.
 
-Send a unique `Idempotency-Key` on either submit endpoint for safe retries. A `503 JOB_DISPATCH_FAILED` is returned honestly when Redis is unavailable; the local edit plan is not lost. In the browser, **Edit PDF** handles page operations and **Edit Text** handles page content overlays.
+Send a unique `Idempotency-Key` on either submit endpoint for safe retries. A `503 JOB_DISPATCH_FAILED` is returned honestly when Redis is unavailable; the local edit plan is not lost. In the browser, **Edit PDF** handles page operations and **Edit Text** offers both styled overlays and true in-place replacement of existing text.
 
 Run backend tests:
 

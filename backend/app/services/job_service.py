@@ -34,6 +34,10 @@ from app.services.pdf_engine import (
     read_page_count,
     validate_page_operations,
 )
+from app.services.pdf_inplace_text_engine import (
+    apply_inplace_operations,
+    validate_inplace_operations,
+)
 from app.services.pdf_text_engine import apply_text_operations, validate_text_operations
 from app.services.storage import (
     CorruptedStoredFileError,
@@ -185,15 +189,17 @@ class JobService:
         document_id: str,
         *,
         operations: Any,
+        mode: str = "overlay",
         expected_base_version_id: str | None = None,
         idempotency_key: str | None = None,
         request_id: str | None = None,
     ) -> JobRecord:
-        """Validate an overlay text plan, persist a queued job, and dispatch it."""
+        """Validate a text plan, persist a queued job, and dispatch it."""
         return self._enqueue_mutation(
             document_id,
             job_type=JOB_TYPE_TEXT_EDIT,
             operations=operations,
+            mode=mode,
             expected_base_version_id=expected_base_version_id,
             idempotency_key=idempotency_key,
             request_id=request_id,
@@ -208,6 +214,7 @@ class JobService:
         expected_base_version_id: str | None,
         idempotency_key: str | None,
         request_id: str | None,
+        mode: str = "page_op",
     ) -> JobRecord:
         """Shared enqueue flow for every immutable PDF mutation."""
         clean_id = self._require_uuid(document_id, code="INVALID_DOCUMENT_ID")
@@ -236,6 +243,7 @@ class JobService:
             job_type,
             operations,
             baseline.source_bytes,
+            mode=mode,
         )
 
         job = JobRecord.create(
@@ -244,6 +252,7 @@ class JobService:
             queue_name=self._settings.celery_queue_pdf_ops,
             params_json={
                 "operations": validated_operations,
+                "mode": mode,
                 "expected_base_version_id": expected_base_version_id,
             },
             idempotency_key=idempotency_key,
@@ -337,6 +346,8 @@ class JobService:
         job_type: str,
         operations: Any,
         source_bytes: bytes,
+        *,
+        mode: str,
     ) -> list[dict[str, Any]]:
         """Validate a submitted plan against the real source PDF before enqueue."""
         try:
@@ -351,10 +362,12 @@ class JobService:
                     )
                 ]
             elif job_type == JOB_TYPE_TEXT_EDIT:
-                items = [
-                    dict(item)
-                    for item in validate_text_operations(operations, page_count=page_count)
-                ]
+                validator = (
+                    validate_inplace_operations
+                    if mode == "inplace"
+                    else validate_text_operations
+                )
+                items = [dict(item) for item in validator(operations, page_count=page_count)]
             else:
                 raise AppError(
                     code="UNSUPPORTED_JOB_TYPE",
@@ -478,6 +491,7 @@ class JobService:
                 job_type,
                 baseline.source_bytes,
                 claimed.params_json.get("operations"),
+                mode=claimed.params_json.get("mode", "page_op"),
             )
             self._beat(claimed, heartbeat)
 
@@ -583,6 +597,8 @@ class JobService:
         job_type: str,
         source_bytes: bytes,
         operations: Any,
+        *,
+        mode: str,
     ) -> _AppliedMutation:
         """Run the matching engine adapter and normalize its safe result."""
         if job_type == JOB_TYPE_PAGE_OP:
@@ -602,11 +618,18 @@ class JobService:
             )
 
         if job_type == JOB_TYPE_TEXT_EDIT:
-            result = apply_text_operations(
-                source_bytes,
-                operations,
-                max_pages=self._settings.max_job_pages,
-            )
+            if mode == "inplace":
+                result = apply_inplace_operations(
+                    source_bytes,
+                    operations,
+                    max_pages=self._settings.max_job_pages,
+                )
+            else:
+                result = apply_text_operations(
+                    source_bytes,
+                    operations,
+                    max_pages=self._settings.max_job_pages,
+                )
             inspection = inspect_pdf(result.output_bytes)
             return _AppliedMutation(
                 output_bytes=result.output_bytes,
@@ -616,6 +639,8 @@ class JobService:
                     "is_likely_scanned": inspection.is_likely_scanned,
                     "scanned_page_count": inspection.scanned_page_count,
                     "covered_regions": result.covered_regions,
+                    "replaced_occurrences": result.replaced_occurrences,
+                    "mode": mode,
                 },
             )
 

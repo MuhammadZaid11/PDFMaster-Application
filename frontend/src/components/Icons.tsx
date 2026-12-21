@@ -72,6 +72,58 @@ export function TypeIcon(props: IconProps) {
   );
 }
 
+export function BoldIcon(props: IconProps) {
+  return (
+    <svg {...baseProps(props)}>
+      <path d="M7 4h6a4 4 0 0 1 0 8H7z" />
+      <path d="M7 12h7a4 4 0 0 1 0 8H7z" />
+    </svg>
+  );
+}
+
+export function ItalicIcon(props: IconProps) {
+  return (
+    <svg {...baseProps(props)}>
+      <path d="M14 4h6" />
+      <path d="m10 20 4-16" />
+      <path d="M4 20h6" />
+    </svg>
+  );
+}
+
+export function AlignLeftIcon(props: IconProps) {
+  return (
+    <svg {...baseProps(props)}>
+      <path d="M4 6h16M4 10h10M4 14h16M4 18h10" />
+    </svg>
+  );
+}
+
+export function AlignCenterIcon(props: IconProps) {
+  return (
+    <svg {...baseProps(props)}>
+      <path d="M4 6h16M7 10h10M4 14h16M7 18h10" />
+    </svg>
+  );
+}
+
+export function AlignRightIcon(props: IconProps) {
+  return (
+    <svg {...baseProps(props)}>
+      <path d="M4 6h16M10 10h10M4 14h16M10 18h10" />
+    </svg>
+  );
+}
+
+export function CrosshairIcon(props: IconProps) {
+  return (
+    <svg {...baseProps(props)}>
+      <circle cx="12" cy="12" r="7" />
+      <path d="M12 2v4M12 18v4M2 12h4M18 12h4" />
+    </svg>
+  );
+}
+
 export function UsersIcon(props: IconProps) {
   return (
     <svg {...baseProps(props)}>
