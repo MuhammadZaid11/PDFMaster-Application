@@ -56,7 +56,11 @@ class TextEditOperationIn(BaseModel):
     max_width: float | None = Field(default=None, description="Overlay wrap/cover width in points.")
     cover: bool | None = Field(
         default=None,
-        description="Overlay only: whiten the target region before drawing.",
+        description="Overlay only: cover the target region before drawing.",
+    )
+    cover_color: str | None = Field(
+        default=None,
+        description="Overlay only: hex fill color for the cover rectangle (default #FFFFFF).",
     )
 
 

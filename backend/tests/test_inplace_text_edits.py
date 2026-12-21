@@ -1,6 +1,8 @@
 """Tests for true in-place text rewriting and immutable versions."""
 
 import io
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -10,6 +12,7 @@ from reportlab.pdfgen import canvas
 
 from app.api.deps import get_job_service
 from app.core.config import Settings
+from app.repositories.jobs import JobRecord
 from app.main import create_app
 from app.services.job_service import JobService, create_job_service
 
@@ -367,4 +370,42 @@ def test_inplace_rejects_character_spacing(tmp_path: Path) -> None:
     job = client.get(f"/api/v1/jobs/{response.json()['job_id']}").json()
     assert job["status"] == "failed", job
     assert job["error_code"] == "UNSUPPORTED_TEXT_STRUCTURE"
+    assert not settings.resolved_version_storage_dir.exists()
+
+
+def test_inplace_type3_or_custom_font_page_reports_unsupported_font_instead_of_not_found(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path)
+    source_pdf = _make_text_pdf([("Hello PDF", 20, 150)])
+
+    reader = PdfReader(io.BytesIO(source_pdf))
+    writer = PdfWriter()
+    writer.clone_document_from_reader(reader)
+    fonts = writer.pages[0]["/Resources"]["/Font"].get_object()
+    font_obj = fonts["/F1"].get_object()
+    font_obj[NameObject("/Subtype")] = NameObject("/Type0")
+    font_obj[NameObject("/BaseFont")] = NameObject("/BAAAAA+Cinzel-Bold")
+    modified = io.BytesIO()
+    writer.write(modified)
+    writer.close()
+
+    service = _eager_service(settings)
+    client = _client(settings, service)
+    document_id = _upload(client, modified.getvalue())
+
+    response = client.post(
+        f"/api/v1/documents/{document_id}/text-edit",
+        json={
+            "mode": "inplace",
+            "operations": [
+                {"page": 1, "find": "Different decoded text", "text": "Replacement"}
+            ],
+        },
+    )
+    assert response.status_code == 202, response.text
+    job = client.get(f"/api/v1/jobs/{response.json()['job_id']}").json()
+    assert job["status"] == "failed", job
+    assert job["error_code"] == "UNSUPPORTED_TEXT_FONT"
+    assert "Overlay" in (job["error_message"] or "")
     assert not settings.resolved_version_storage_dir.exists()

@@ -113,6 +113,8 @@ class Settings(BaseSettings):
     celery_task_default_retry_delay_seconds: int = Field(default=5, ge=1)
     celery_task_max_retries: int = Field(default=3, ge=0)
     celery_result_expires_seconds: int = Field(default=86_400, ge=60)
+    job_stale_timeout_seconds: int = Field(default=300, ge=30, le=86_400)
+    job_cancel_grace_seconds: int = Field(default=60, ge=5, le=600)
     max_job_pages: int = Field(default=1000, ge=1, le=10_000)
 
     # Immutable page-op versions live beside uploads but never overwrite the source PDF.

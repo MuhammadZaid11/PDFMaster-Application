@@ -10,6 +10,7 @@ export interface ApiErrorDetail {
   code: string;
   message: string;
   request_id?: string | null;
+  active_job_id?: string | null;
 }
 
 export interface ApiErrorEnvelope {

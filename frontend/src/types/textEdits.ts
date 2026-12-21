@@ -30,8 +30,10 @@ export interface TextEditOperation {
   align?: TextAlignment;
   /** Overlay wrap/cover width in PDF points. */
   max_width?: number;
-  /** Overlay only: whiten the target region before drawing. */
+  /** Overlay only: cover the target region before drawing. */
   cover?: boolean;
+  /** Overlay only: hex fill color for the cover rectangle (default #FFFFFF). */
+  cover_color?: string;
 }
 
 export interface TextEditsRequest {
@@ -59,4 +61,5 @@ export interface TextEditDraft extends TextEditOperation {
   align: TextAlignment;
   max_width: number;
   cover: boolean;
+  cover_color: string;
 }

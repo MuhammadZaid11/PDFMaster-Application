@@ -91,6 +91,19 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _parse_timestamp(value: str | None) -> datetime | None:
+    """Parse a stored ISO timestamp, treating malformed values as unknown."""
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
 class JobDispatcher(Protocol):
     """Callable that hands a queued job to the correct Celery task."""
 
@@ -231,11 +244,16 @@ class JobService:
                 return existing
 
         active = self._jobs.find_active_for_document(clean_id)
-        if active is not None:
+        if active is not None and not self._release_stale_job(active):
             raise AppError(
                 code="ACTIVE_JOB_EXISTS",
-                message="Another PDF edit is already running for this document.",
+                message=(
+                    f"Job {active.job_id} is still {active.status} for this document. "
+                    "Wait for it, or cancel it below; stuck jobs are released automatically "
+                    f"after {self._settings.job_stale_timeout_seconds} seconds."
+                ),
                 status_code=status.HTTP_409_CONFLICT,
+                active_job_id=active.job_id,
             )
 
         baseline = self._load_baseline(clean_id, expected_base_version_id)
@@ -290,6 +308,57 @@ class JobService:
         dispatched = replace(current, celery_task_id=task_id)
         self._jobs.save(dispatched)
         return dispatched
+
+    def _release_stale_job(self, job: JobRecord) -> bool:
+        """Release a stuck queued/running job so a document can be edited again.
+
+        A live worker refreshes `heartbeat_at` during processing. If a running
+        job goes quiet beyond the configured timeout (or a cancel request is not
+        honoured within the grace period), it is terminal and no longer blocks
+        new work. The original PDF remains untouched either way.
+        """
+        now = datetime.now(timezone.utc)
+        timeout = self._settings.job_stale_timeout_seconds
+
+        if job.status == "queued":
+            reference = _parse_timestamp(job.created_at)
+            if reference is None or (now - reference).total_seconds() < timeout:
+                return False
+            released = replace(
+                job,
+                status="failed",
+                error_code="STALE_JOB_RECOVERED",
+                error_message="The queued job did not start in time and was released safely.",
+                finished_at=utc_now_iso(),
+            )
+        elif job.status == "running":
+            cancel_at = _parse_timestamp(job.cancel_requested_at)
+            grace = min(timeout, self._settings.job_cancel_grace_seconds)
+            if cancel_at is not None and (now - cancel_at).total_seconds() >= grace:
+                released = replace(job, status="cancelled", finished_at=utc_now_iso())
+            else:
+                reference = (
+                    _parse_timestamp(job.heartbeat_at)
+                    or _parse_timestamp(job.started_at)
+                    or _parse_timestamp(job.created_at)
+                )
+                if reference is None or (now - reference).total_seconds() < timeout:
+                    return False
+                released = replace(
+                    job,
+                    status="failed",
+                    error_code="STALE_JOB_RECOVERED",
+                    error_message="The worker stopped responding and the job was released safely.",
+                    finished_at=utc_now_iso(),
+                )
+        else:
+            return False
+
+        self._jobs.save(released)
+        logger.warning(
+            "Released stale %s job %s for document %s", job.status, job.job_id, job.document_id
+        )
+        return True
 
     def _load_baseline(
         self,
@@ -362,11 +431,16 @@ class JobService:
                     )
                 ]
             elif job_type == JOB_TYPE_TEXT_EDIT:
-                validator = (
-                    validate_inplace_operations
-                    if mode == "inplace"
-                    else validate_text_operations
-                )
+                if mode == "inplace":
+                    validator = validate_inplace_operations
+                elif mode == "overlay":
+                    validator = validate_text_operations
+                else:
+                    raise AppError(
+                        code="INVALID_TEXT_EDIT_MODE",
+                        message=f"Unsupported text edit mode '{mode}'.",
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    )
                 items = [dict(item) for item in validator(operations, page_count=page_count)]
             else:
                 raise AppError(
@@ -407,7 +481,19 @@ class JobService:
         if job.status == "queued":
             cancelled = replace(job, status="cancelled", finished_at=now)
         else:
-            cancelled = replace(job, cancel_requested_at=job.cancel_requested_at or now)
+            reference = _parse_timestamp(job.heartbeat_at) or _parse_timestamp(job.started_at)
+            quiet_seconds = (
+                (datetime.now(timezone.utc) - reference).total_seconds()
+                if reference is not None
+                else self._settings.job_cancel_grace_seconds
+            )
+            if quiet_seconds >= min(
+                self._settings.job_stale_timeout_seconds,
+                self._settings.job_cancel_grace_seconds,
+            ):
+                cancelled = replace(job, status="cancelled", finished_at=now)
+            else:
+                cancelled = replace(job, cancel_requested_at=job.cancel_requested_at or now)
         self._jobs.save(cancelled)
         return cancelled
 
@@ -624,11 +710,17 @@ class JobService:
                     operations,
                     max_pages=self._settings.max_job_pages,
                 )
-            else:
+            elif mode == "overlay":
                 result = apply_text_operations(
                     source_bytes,
                     operations,
                     max_pages=self._settings.max_job_pages,
+                )
+            else:
+                raise AppError(
+                    code="INVALID_TEXT_EDIT_MODE",
+                    message=f"Unsupported text edit mode '{mode}'.",
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 )
             inspection = inspect_pdf(result.output_bytes)
             return _AppliedMutation(

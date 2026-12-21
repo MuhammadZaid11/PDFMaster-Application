@@ -38,18 +38,21 @@ export class ApiError extends Error {
   public readonly status: number;
   public readonly code: string;
   public readonly requestId?: string | null;
+  public readonly activeJobId?: string | null;
 
   constructor(
     message: string,
     status = 0,
     code = 'NETWORK_ERROR',
     requestId?: string | null,
+    activeJobId?: string | null,
   ) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
     this.requestId = requestId;
+    this.activeJobId = activeJobId;
   }
 }
 
@@ -69,6 +72,7 @@ async function parseErrorResponse(response: Response): Promise<ApiError> {
   let message = `Request failed with status ${response.status}.`;
   let code = 'HTTP_ERROR';
   let requestId: string | null | undefined = response.headers.get('X-Request-ID');
+  let activeJobId: string | null | undefined;
 
   try {
     const payload = (await response.json()) as Partial<ApiErrorEnvelope>;
@@ -76,12 +80,13 @@ async function parseErrorResponse(response: Response): Promise<ApiError> {
       message = payload.error.message || message;
       code = payload.error.code || code;
       requestId = payload.error.request_id ?? requestId;
+      activeJobId = payload.error.active_job_id;
     }
   } catch {
     // Non-JSON error body (e.g., proxy HTML error page) — keep fallback message.
   }
 
-  return new ApiError(message, response.status, code, requestId);
+  return new ApiError(message, response.status, code, requestId, activeJobId);
 }
 
 /**
@@ -284,6 +289,7 @@ function parseErrorText(
   let message = `Request failed with status ${status}.`;
   let code = 'HTTP_ERROR';
   let requestId: string | null | undefined = requestIdHeader;
+  let activeJobId: string | null | undefined;
 
   if (rawText) {
     try {
@@ -292,13 +298,14 @@ function parseErrorText(
         message = payload.error.message || message;
         code = payload.error.code || code;
         requestId = payload.error.request_id ?? requestId;
+        activeJobId = payload.error.active_job_id;
       }
     } catch {
       // Non-JSON error body — keep safe fallback message.
     }
   }
 
-  return new ApiError(message, status, code, requestId);
+  return new ApiError(message, status, code, requestId, activeJobId);
 }
 
 /**

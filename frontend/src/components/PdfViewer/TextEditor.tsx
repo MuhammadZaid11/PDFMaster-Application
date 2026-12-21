@@ -9,7 +9,13 @@ import {
 } from 'react';
 import type { PDFDocumentProxy } from 'pdfjs-dist/types/src/display/api';
 import { usePdfDocument } from '../../hooks/usePdfDocument';
-import { ApiError, cancelJob, getJobStatus, saveTextEdits } from '../../services/api';
+import {
+  ApiError,
+  cancelJob,
+  getDocumentContent,
+  getJobStatus,
+  saveTextEdits,
+} from '../../services/api';
 import type {
   JobStatus,
   JobStatusResponse,
@@ -18,14 +24,16 @@ import type {
 import type {
   TextEditDraft,
   TextEditMode,
-  TextEditsRequest,
   TextEditOperation,
+  TextEditsRequest,
 } from '../../types/textEdits';
 import {
   AlertCircleIcon,
   ArrowLeftIcon,
   CrosshairIcon,
+  RedoIcon,
   SaveIcon,
+  TrashIcon,
   TypeIcon,
   UndoIcon,
 } from '../Icons';
@@ -47,21 +55,43 @@ interface DragState {
   originX: number;
   originY: number;
   rect: DOMRect;
+  moved: boolean;
+  snapshotBeforeDrag: TextEditDraft[];
 }
 
 const MIN_ZOOM = 0.25;
 const MAX_ZOOM = 4.0;
 const ZOOM_STEP = 0.25;
+const MAX_HISTORY_STEPS = 50;
 const JOB_POLL_INTERVAL_MS = 1_500;
 const JOB_POLL_MAX_ATTEMPTS = 200;
+
 const TERMINAL_JOB_STATUSES: ReadonlySet<JobStatus> = new Set<JobStatus>([
   'succeeded',
   'failed',
   'cancelled',
 ]);
 
+const OVERLAY_FALLBACK_CODES: ReadonlySet<string> = new Set<string>([
+  'UNSUPPORTED_TEXT_FONT',
+  'UNSUPPORTED_TEXT_STRUCTURE',
+  'UNSUPPORTED_CONTENT_STREAM',
+  'TEXT_NOT_FOUND',
+  'INVALID_TEXT_POSITION',
+  'NO_TEXT_UNDER_CURSOR',
+  'AMBIGUOUS_TEXT_EDIT',
+]);
+
 function clamp(value: number, min: number, max: number): number {
   return Math.min(Math.max(value, min), Math.max(min, max));
+}
+
+function roundHalfPoint(value: number): number {
+  return Math.round(value * 2) / 2;
+}
+
+function cloneDrafts(items: TextEditDraft[]): TextEditDraft[] {
+  return items.map((draft) => ({ ...draft }));
 }
 
 function createDraftId(): string {
@@ -127,8 +157,9 @@ function createDraft(page: number, x: number, y: number, pageSize: PageSize): Te
     bold: false,
     italic: false,
     align: 'left',
-    max_width: clamp(pageSize.width - x - 12, 40, 2000),
+    max_width: clamp(Math.round(pageSize.width - x - 12), 40, 2000),
     cover: true,
+    cover_color: '#FFFFFF',
   };
 }
 
@@ -157,6 +188,7 @@ function toOperation(draft: TextEditDraft, mode: TextEditMode): TextEditOperatio
     y: draft.y,
     max_width: draft.max_width,
     cover: draft.cover,
+    cover_color: draft.cover_color,
   };
 }
 
@@ -173,9 +205,10 @@ export interface TextEditorProps {
 /**
  * Professional text editor with two real engines:
  *
- * - Overlay draws styled text on top of the page.
- * - In-place rewrites matched text operators in the PDF content stream and
- *   commits a new immutable version. Unsupported PDFs fail honestly.
+ * - Overlay draws styled text on top of the page (with customizable cover background).
+ * - Replace existing rewrites matched text operators in the PDF content stream and
+ *   commits a new immutable version. Unsupported PDFs fail honestly with a one-click
+ *   switch to Overlay with Cover.
  */
 export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
   const { pdfDoc, loading, error, reload } = usePdfDocument(documentId);
@@ -184,9 +217,13 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
   const [picking, setPicking] = useState(false);
   const [drafts, setDrafts] = useState<TextEditDraft[]>([]);
   const [baseline, setBaseline] = useState<TextEditDraft[]>([]);
+  const [undoStack, setUndoStack] = useState<TextEditDraft[][]>([]);
+  const [redoStack, setRedoStack] = useState<TextEditDraft[][]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [pageNumber, setPageNumber] = useState(1);
   const [pageSize, setPageSize] = useState<PageSize>({ width: 612, height: 792 });
+  const [pageTextLines, setPageTextLines] = useState<string[]>([]);
+  const [unsupportedFontPages, setUnsupportedFontPages] = useState<Record<number, boolean>>({});
   const [manualScale, setManualScale] = useState(1);
   const [displayScale, setDisplayScale] = useState(1);
   const [fitToWidth, setFitToWidth] = useState(true);
@@ -197,6 +234,7 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
   const [message, setMessage] = useState<string | null>(null);
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [jobId, setJobId] = useState<string | null>(null);
+  const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [cancelRequested, setCancelRequested] = useState(false);
 
   const stageRef = useRef<HTMLDivElement>(null);
@@ -204,6 +242,8 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
   const dragRef = useRef<DragState | null>(null);
   const savingRef = useRef(false);
   const saveControllerRef = useRef<AbortController | null>(null);
+  const draftsRef = useRef<TextEditDraft[]>(drafts);
+  draftsRef.current = drafts;
 
   useEffect(() => {
     const element = stageRef.current;
@@ -230,14 +270,18 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
     setRenderDoc(pdfDoc);
     setDrafts([]);
     setBaseline([]);
+    setUndoStack([]);
+    setRedoStack([]);
     setSelectedId(null);
     setPageNumber(1);
+    setUnsupportedFontPages({});
     setRenderError(null);
     setStatus('idle');
     setProgress(0);
     setMessage(null);
     setErrorCode(null);
     setJobId(null);
+    setActiveJobId(null);
     setCancelRequested(false);
   }, [pdfDoc]);
 
@@ -247,13 +291,22 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
 
     void pdfDoc
       .getPage(pageNumber)
-      .then((page) => {
+      .then(async (page) => {
         if (cancelled) return;
         const viewport = page.getViewport({ scale: 1 });
         setPageSize({ width: viewport.width, height: viewport.height });
+        const content = await page.getTextContent();
+        if (cancelled) return;
+        const lines: string[] = [];
+        for (const item of content.items) {
+          if ('str' in item && item.str.trim()) {
+            lines.push(item.str.trim());
+          }
+        }
+        setPageTextLines(lines);
       })
       .catch(() => {
-        // The viewer already surfaces document-level errors; keep the last size.
+        if (!cancelled) setPageTextLines([]);
       });
 
     return () => {
@@ -274,31 +327,133 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
   const busy = status === 'saving' || jobId !== null;
   const displayTitle = title || `Document ${documentId.slice(0, 8)}`;
 
+  const pushHistory = useCallback((snapshot: TextEditDraft[]) => {
+    setUndoStack((prev) => [...prev.slice(-(MAX_HISTORY_STEPS - 1)), cloneDrafts(snapshot)]);
+    setRedoStack([]);
+  }, []);
+
+  const applyDraftChange = useCallback(
+    (updater: (prev: TextEditDraft[]) => TextEditDraft[], recordHistory = true) => {
+      if (recordHistory) {
+        pushHistory(draftsRef.current);
+      }
+      setDrafts((prev) => updater(prev));
+    },
+    [pushHistory],
+  );
+
   const clearFeedback = useCallback(() => {
     setStatus((current) => (current === 'error' || current === 'success' ? 'idle' : current));
     setMessage(null);
     setErrorCode(null);
+    setActiveJobId(null);
     setCancelRequested(false);
   }, []);
 
   const markError = useCallback((code: string, detail: string) => {
+    setJobId(null);
     setStatus('error');
     setProgress(0);
     setErrorCode(code);
     setMessage(`${detail} Your text edits are preserved locally and the original PDF was not modified.`);
   }, []);
 
+  const handleUndo = useCallback(() => {
+    if (busy) return;
+    setUndoStack((prev) => {
+      if (prev.length === 0) return prev;
+      const previous = prev[prev.length - 1];
+      setRedoStack((redo) => [...redo.slice(-(MAX_HISTORY_STEPS - 1)), cloneDrafts(draftsRef.current)]);
+      setDrafts(cloneDrafts(previous));
+      clearFeedback();
+      return prev.slice(0, -1);
+    });
+  }, [busy, clearFeedback]);
+
+  const handleRedo = useCallback(() => {
+    if (busy) return;
+    setRedoStack((prev) => {
+      if (prev.length === 0) return prev;
+      const next = prev[prev.length - 1];
+      setUndoStack((undo) => [...undo.slice(-(MAX_HISTORY_STEPS - 1)), cloneDrafts(draftsRef.current)]);
+      setDrafts(cloneDrafts(next));
+      clearFeedback();
+      return prev.slice(0, -1);
+    });
+  }, [busy, clearFeedback]);
+
+  const sampleBackgroundColor = useCallback(
+    (pdfX: number, pdfY: number): string => {
+      try {
+        const canvas = stageRef.current?.querySelector('canvas.pdf-canvas') as HTMLCanvasElement | null;
+        if (!canvas || canvas.width <= 0 || canvas.height <= 0 || pageSize.width <= 0 || pageSize.height <= 0) {
+          return '#FFFFFF';
+        }
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        if (!ctx) return '#FFFFFF';
+
+        const cx = (pdfX / pageSize.width) * canvas.width;
+        const cy = ((pageSize.height - pdfY) / pageSize.height) * canvas.height;
+        const offsets = [
+          [-8, -14],
+          [0, -16],
+          [12, -16],
+          [-10, 6],
+          [8, 6],
+        ];
+        const samples: Array<[number, number, number, number]> = [];
+        for (const [dx, dy] of offsets) {
+          const sx = Math.min(canvas.width - 1, Math.max(0, Math.round(cx + dx)));
+          const sy = Math.min(canvas.height - 1, Math.max(0, Math.round(cy + dy)));
+          const pixel = ctx.getImageData(sx, sy, 1, 1).data;
+          if (pixel[3] < 200) continue;
+          const lum = 0.299 * pixel[0] + 0.587 * pixel[1] + 0.114 * pixel[2];
+          samples.push([pixel[0], pixel[1], pixel[2], lum]);
+        }
+        if (samples.length === 0) return '#FFFFFF';
+        // Pick the brightest clean background sample to avoid dark glyph ink.
+        samples.sort((a, b) => b[3] - a[3]);
+        const [r, g, b] = samples[0];
+        const toHex = (value: number) => value.toString(16).padStart(2, '0').toUpperCase();
+        return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+      } catch {
+        return '#FFFFFF';
+      }
+    },
+    [pageSize],
+  );
+
   const handleModeChange = useCallback(
-    (nextMode: TextEditMode) => {
+    (nextMode: TextEditMode, { preserveDrafts = false }: { preserveDrafts?: boolean } = {}) => {
       if (busy || nextMode === mode) return;
       setMode(nextMode);
       setPicking(nextMode === 'inplace');
-      setDrafts([]);
-      setBaseline([]);
-      setSelectedId(null);
-      clearFeedback();
+      if (preserveDrafts) {
+        pushHistory(draftsRef.current);
+        setDrafts((prev) =>
+          prev.map((draft) => ({
+            ...draft,
+            cover: nextMode === 'overlay' ? true : false,
+            cover_color:
+              nextMode === 'overlay'
+                ? sampleBackgroundColor(draft.x, draft.y)
+                : draft.cover_color || '#FFFFFF',
+          })),
+        );
+        clearFeedback();
+        setMessage(
+          'Switched to Overlay (Cover) with sampled background color. Review placement and click Save & Export.',
+        );
+      } else {
+        setDrafts([]);
+        setBaseline([]);
+        setUndoStack([]);
+        setRedoStack([]);
+        setSelectedId(null);
+        clearFeedback();
+      }
     },
-    [busy, clearFeedback, mode],
+    [busy, clearFeedback, mode, pushHistory, sampleBackgroundColor],
   );
 
   const handlePageChange = useCallback(
@@ -329,6 +484,29 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
     });
   }, [displayScale]);
 
+  const handleDownloadPdf = useCallback(async () => {
+    try {
+      const buffer = await getDocumentContent(documentId);
+      const blob = new Blob([buffer], { type: 'application/pdf' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = displayTitle.toLowerCase().endsWith('.pdf')
+        ? displayTitle
+        : `${displayTitle}.pdf`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      const apiError = err instanceof ApiError ? err : null;
+      markError(
+        apiError?.code ?? 'DOWNLOAD_FAILED',
+        apiError?.message ?? 'Unable to download the PDF right now.',
+      );
+    }
+  }, [displayTitle, documentId, markError]);
+
   const pickTextAt = useCallback(
     async (pdfX: number, pdfY: number) => {
       if (!renderDoc) return;
@@ -348,12 +526,13 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
           const distance = (x + width / 2 - pdfX) ** 2 + (y + height / 2 - pdfY) ** 2;
           if (distance < bestDistance) {
             bestDistance = distance;
+            const rawSize = Math.hypot(transform[2], transform[3]) || 12;
             best = {
               str: item.str.trim(),
               x,
               y,
               width,
-              size: clamp(Math.hypot(transform[2], transform[3]) || 12, 4, 96),
+              size: clamp(roundHalfPoint(rawSize), 4, 96),
             };
           }
         }
@@ -371,15 +550,17 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
         draft.find = best.str;
         draft.text = best.str;
         draft.font_size = best.size;
-        draft.max_width = clamp(best.width + 40, 40, 2000);
-        draft.cover = false;
-        setDrafts((previous) => [...previous, draft]);
+        draft.max_width = clamp(Math.round(best.width + 24), 40, 2000);
+        draft.cover = mode === 'overlay';
+        draft.cover_color =
+          mode === 'overlay' ? sampleBackgroundColor(best.x, best.y) : '#FFFFFF';
+        applyDraftChange((previous) => [...previous, draft]);
         setSelectedId(draft.id);
       } catch {
         markError('TEXT_PICK_FAILED', 'This page could not be inspected for selectable text.');
       }
     },
-    [clearFeedback, markError, pageNumber, pageSize, renderDoc],
+    [applyDraftChange, clearFeedback, markError, mode, pageNumber, pageSize, renderDoc, sampleBackgroundColor],
   );
 
   const handleLayerClick = useCallback(
@@ -393,39 +574,68 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
       const x = clamp(fractionX * pageSize.width, 4, Math.max(4, pageSize.width - 24));
       const y = clamp((1 - fractionY) * pageSize.height, 16, pageSize.height);
 
-      if (mode === 'inplace' && picking) {
+      if (picking) {
         void pickTextAt(x, y);
         return;
       }
 
       clearFeedback();
       const draft = createDraft(pageNumber, x, y, pageSize);
-      setDrafts((previous) => [...previous, draft]);
+      draft.cover_color = sampleBackgroundColor(x, y);
+      applyDraftChange((previous) => [...previous, draft]);
       setSelectedId(draft.id);
     },
-    [busy, clearFeedback, mode, pageNumber, pageSize, pickTextAt, picking],
+    [applyDraftChange, busy, clearFeedback, pageNumber, pageSize, pickTextAt, picking, sampleBackgroundColor],
   );
 
   const updateDraft = useCallback(
-    (id: string, patch: Partial<TextEditDraft>) => {
+    (id: string, patch: Partial<TextEditDraft>, recordHistory = true) => {
       if (busy) return;
       clearFeedback();
-      setDrafts((previous) =>
-        previous.map((draft) => (draft.id === id ? { ...draft, ...patch } : draft)),
+      applyDraftChange(
+        (previous) => previous.map((draft) => (draft.id === id ? { ...draft, ...patch } : draft)),
+        recordHistory,
       );
     },
-    [busy, clearFeedback],
+    [applyDraftChange, busy, clearFeedback],
+  );
+
+  const handleDuplicateDraft = useCallback(
+    (id: string) => {
+      if (busy) return;
+      const source = draftsRef.current.find((draft) => draft.id === id);
+      if (!source) return;
+      const copy: TextEditDraft = {
+        ...source,
+        id: createDraftId(),
+        x: mode === 'overlay' ? clamp(source.x + 16, 0, Math.max(0, pageSize.width - 20)) : source.x,
+        y: mode === 'overlay' ? clamp(source.y - 18, 16, pageSize.height) : source.y,
+        occurrence: mode === 'inplace' ? Math.min(100, source.occurrence + 1) : source.occurrence,
+      };
+      clearFeedback();
+      applyDraftChange((previous) => [...previous, copy]);
+      setSelectedId(copy.id);
+    },
+    [applyDraftChange, busy, clearFeedback, mode, pageSize],
   );
 
   const handleRemoveDraft = useCallback(
     (id: string) => {
       if (busy) return;
       clearFeedback();
-      setDrafts((previous) => previous.filter((draft) => draft.id !== id));
+      applyDraftChange((previous) => previous.filter((draft) => draft.id !== id));
       setSelectedId((current) => (current === id ? null : current));
     },
-    [busy, clearFeedback],
+    [applyDraftChange, busy, clearFeedback],
   );
+
+  const handleClearPage = useCallback(() => {
+    if (busy) return;
+    if (draftsRef.current.every((draft) => draft.page !== pageNumber)) return;
+    clearFeedback();
+    applyDraftChange((previous) => previous.filter((draft) => draft.page !== pageNumber));
+    setSelectedId(null);
+  }, [applyDraftChange, busy, clearFeedback, pageNumber]);
 
   const handleDragStart = useCallback(
     (event: ReactPointerEvent<HTMLSpanElement>, draft: TextEditDraft) => {
@@ -439,6 +649,8 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
         originX: draft.x,
         originY: draft.y,
         rect: layerRef.current.getBoundingClientRect(),
+        moved: false,
+        snapshotBeforeDrag: cloneDrafts(draftsRef.current),
       };
       setSelectedId(draft.id);
     },
@@ -452,30 +664,46 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
 
       const deltaX = ((event.clientX - drag.startClientX) / drag.rect.width) * pageSize.width;
       const deltaY = -((event.clientY - drag.startClientY) / drag.rect.height) * pageSize.height;
-      updateDraft(drag.id, {
-        x: clamp(drag.originX + deltaX, 0, Math.max(0, pageSize.width - 20)),
-        y: clamp(drag.originY + deltaY, 16, pageSize.height),
-      });
+      if (Math.abs(deltaX) > 1 || Math.abs(deltaY) > 1) {
+        drag.moved = true;
+      }
+      updateDraft(
+        drag.id,
+        {
+          x: clamp(drag.originX + deltaX, 0, Math.max(0, pageSize.width - 20)),
+          y: clamp(drag.originY + deltaY, 16, pageSize.height),
+        },
+        false,
+      );
     },
     [pageSize, updateDraft],
   );
 
-  const handleDragEnd = useCallback((event: ReactPointerEvent<HTMLSpanElement>) => {
-    dragRef.current = null;
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
-    }
-  }, []);
+  const handleDragEnd = useCallback(
+    (event: ReactPointerEvent<HTMLSpanElement>) => {
+      const drag = dragRef.current;
+      if (drag?.moved) {
+        pushHistory(drag.snapshotBeforeDrag);
+      }
+      dragRef.current = null;
+      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+    },
+    [pushHistory],
+  );
 
   const handleReset = useCallback(() => {
     if (busy) return;
-    setDrafts(baseline.map((draft) => ({ ...draft })));
+    pushHistory(draftsRef.current);
+    setDrafts(cloneDrafts(baseline));
     setSelectedId(null);
     setStatus('idle');
     setProgress(0);
     setMessage(null);
     setErrorCode(null);
-  }, [baseline, busy]);
+    setActiveJobId(null);
+  }, [baseline, busy, pushHistory]);
 
   const handleSave = useCallback(async () => {
     if (!renderDoc || !isDirty || savingRef.current || jobId) return;
@@ -501,13 +729,17 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
       markError('FIND_TEXT_REQUIRED', 'Every in-place edit needs its source text.');
       return;
     }
-    if (mode === 'inplace' && new Set(operations.map((item) => item.find?.trim())).size !== operations.length) {
-      markError('AMBIGUOUS_TEXT_EDIT', 'Use one edit per exact source text.');
+    if (
+      mode === 'inplace' &&
+      new Set(operations.map((item) => `${item.page}:${item.find?.trim()}`)).size !== operations.length
+    ) {
+      markError('AMBIGUOUS_TEXT_EDIT', 'Use one edit per exact source text on the same page.');
       return;
     }
     if (
       operations.some(
-        (operation) => /[^\x00-\xFF]/.test(operation.text) || /[^\x00-\xFF]/.test(operation.find ?? ''),
+        (operation) =>
+          /[^\x00-\xFF]/.test(operation.text) || /[^\x00-\xFF]/.test(operation.find ?? ''),
       )
     ) {
       markError(
@@ -527,11 +759,13 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
     setProgress(20);
     setMessage('Submitting text edits to the worker…');
     setErrorCode(null);
+    setActiveJobId(null);
     setCancelRequested(false);
 
     const finishSuccess = (job: JobStatusResponse | PageOperationsAccepted) => {
       const version = 'result' in job ? job.result?.version_number : undefined;
       setJobId(null);
+      setActiveJobId(null);
       setStatus('success');
       setProgress(100);
       setMessage(
@@ -585,13 +819,20 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
           finishSuccess(job);
           return;
         }
+        const jobErrorCode =
+          job.error_code || (job.status === 'cancelled' ? 'JOB_CANCELLED' : 'JOB_FAILED');
+        if (jobErrorCode === 'UNSUPPORTED_TEXT_FONT') {
+          setUnsupportedFontPages((prev) => ({ ...prev, [pageNumber]: true }));
+        }
         markError(
-          job.error_code || (job.status === 'cancelled' ? 'JOB_CANCELLED' : 'JOB_FAILED'),
+          jobErrorCode,
           job.error_message || 'The worker could not apply the text edits.',
         );
         return;
       }
 
+      setActiveJobId(accepted.job_id);
+      setJobId(null);
       setStatus('error');
       setErrorCode('JOB_POLL_TIMEOUT');
       setProgress(0);
@@ -599,6 +840,8 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
       const apiError = err instanceof ApiError ? err : null;
+      setJobId(null);
+      setActiveJobId(apiError?.activeJobId ?? null);
       markError(
         apiError?.code ?? 'UNKNOWN_ERROR',
         apiError?.status === 404
@@ -611,22 +854,78 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
     }
   }, [drafts, documentId, isDirty, jobId, markError, mode, reload, renderDoc]);
 
-  const handleCancelJob = useCallback(async () => {
-    if (!jobId || cancelRequested) return;
-    setCancelRequested(true);
-    setMessage('Requesting job cancellation…');
-    try {
-      await cancelJob(jobId);
-      setMessage('Cancellation requested. Waiting for the worker to stop safely…');
-    } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') return;
-      const apiError = err instanceof ApiError ? err : null;
-      setCancelRequested(false);
-      setStatus('error');
-      setErrorCode(apiError?.code ?? 'CANCEL_FAILED');
-      setMessage(`${apiError?.message ?? 'Unable to request cancellation.'} Your text edits are preserved locally.`);
+  // Keyboard shortcuts: Ctrl/Cmd+S (save), Ctrl/Cmd+Z (undo), Ctrl/Cmd+Shift+Z/Y (redo), Escape (deselect).
+  useEffect(() => {
+    function handleKeyDown(event: KeyboardEvent) {
+      const mod = event.ctrlKey || event.metaKey;
+      const key = event.key.toLowerCase();
+
+      if (key === 'escape') {
+        setSelectedId(null);
+        return;
+      }
+      if (!mod) return;
+
+      if (key === 's') {
+        event.preventDefault();
+        void handleSave();
+        return;
+      }
+      const target = event.target as HTMLElement | null;
+      const isEditingInput =
+        target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA');
+      if (isEditingInput) return;
+
+      if (key === 'z' && !event.shiftKey) {
+        event.preventDefault();
+        handleUndo();
+      } else if ((key === 'z' && event.shiftKey) || key === 'y') {
+        event.preventDefault();
+        handleRedo();
+      }
     }
-  }, [cancelRequested, jobId]);
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [handleRedo, handleSave, handleUndo]);
+
+  const handleCancelJob = useCallback(
+    async (targetJobId: string | null = jobId) => {
+      if (!targetJobId || cancelRequested) return;
+      setCancelRequested(true);
+      setMessage('Requesting job cancellation…');
+      try {
+        await cancelJob(targetJobId);
+        setMessage('Cancellation requested. Waiting for the worker to stop safely…');
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        const apiError = err instanceof ApiError ? err : null;
+        setCancelRequested(false);
+        setStatus('error');
+        setErrorCode(apiError?.code ?? 'CANCEL_FAILED');
+        setMessage(
+          `${apiError?.message ?? 'Unable to request cancellation.'} Your text edits are preserved locally.`,
+        );
+      }
+    },
+    [cancelRequested, jobId],
+  );
+
+  const countMatchesForDraft = useCallback(
+    (draft: TextEditDraft): number | null => {
+      if (mode !== 'inplace') return null;
+      const needle = draft.find.trim();
+      if (!needle) return null;
+      return pageTextLines.filter((line) => line === needle).length;
+    },
+    [mode, pageTextLines],
+  );
+
+  const showOverlayFallback =
+    mode === 'inplace' &&
+    status === 'error' &&
+    errorCode !== null &&
+    OVERLAY_FALLBACK_CODES.has(errorCode);
 
   const cancelButton = jobId ? (
     <button
@@ -636,6 +935,15 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
       disabled={cancelRequested}
     >
       {cancelRequested ? 'Cancelling…' : 'Cancel job'}
+    </button>
+  ) : activeJobId ? (
+    <button
+      type="button"
+      className="btn-secondary btn-sm btn-with-icon organizer-feedback__cancel"
+      onClick={() => void handleCancelJob(activeJobId)}
+      disabled={cancelRequested}
+    >
+      {cancelRequested ? 'Cancelling…' : 'Cancel active job'}
     </button>
   ) : null;
 
@@ -697,6 +1005,7 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
         onZoomIn={handleZoomIn}
         onZoomOut={handleZoomOut}
         onToggleFitWidth={handleToggleFitWidth}
+        onDownload={() => void handleDownloadPdf()}
       />
 
       <header className="organizer-header">
@@ -718,10 +1027,41 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
           <button
             type="button"
             className="btn-secondary btn-sm btn-with-icon"
+            onClick={handleUndo}
+            disabled={undoStack.length === 0 || busy}
+            title="Undo (Ctrl+Z)"
+            aria-label="Undo"
+          >
+            <UndoIcon width={15} height={15} />
+            Undo
+          </button>
+          <button
+            type="button"
+            className="btn-secondary btn-sm btn-with-icon"
+            onClick={handleRedo}
+            disabled={redoStack.length === 0 || busy}
+            title="Redo (Ctrl+Shift+Z)"
+            aria-label="Redo"
+          >
+            <RedoIcon width={15} height={15} />
+            Redo
+          </button>
+          <button
+            type="button"
+            className="btn-secondary btn-sm btn-with-icon"
+            onClick={handleClearPage}
+            disabled={currentDrafts.length === 0 || busy}
+            title="Clear edits on this page"
+          >
+            <TrashIcon width={15} height={15} />
+            Clear page
+          </button>
+          <button
+            type="button"
+            className="btn-secondary btn-sm"
             onClick={handleReset}
             disabled={!isDirty || busy}
           >
-            <UndoIcon width={15} height={15} />
             Reset
           </button>
           <button
@@ -729,6 +1069,7 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
             className="btn-primary btn-sm btn-with-icon"
             onClick={() => void handleSave()}
             disabled={!isDirty || busy || drafts.length === 0}
+            title="Save & Export (Ctrl+S)"
           >
             <SaveIcon width={15} height={15} />
             {busy ? 'Saving…' : 'Save & Export'}
@@ -759,24 +1100,24 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
           </button>
         </div>
 
-        {mode === 'inplace' && (
-          <button
-            type="button"
-            className={`btn-secondary btn-sm btn-with-icon ${picking ? 'is-active' : ''}`}
-            onClick={() => setPicking((previous) => !previous)}
-            disabled={busy}
-            aria-pressed={picking}
-            title="Click existing PDF text to select it for replacement"
-          >
-            <CrosshairIcon width={15} height={15} />
-            {picking ? 'Pick text: on' : 'Pick text: off'}
-          </button>
-        )}
+        <button
+          type="button"
+          className={`btn-secondary btn-sm btn-with-icon ${picking ? 'is-active' : ''}`}
+          onClick={() => setPicking((previous) => !previous)}
+          disabled={busy}
+          aria-pressed={picking}
+          title="Click existing PDF text to select its position, size, and background color"
+        >
+          <CrosshairIcon width={15} height={15} />
+          {picking ? 'Pick text: on' : 'Pick text: off'}
+        </button>
 
         <span className="text-editor-toolbar__hint">
           {mode === 'inplace'
             ? 'Pick text, edit the replacement, then choose font, style, color and alignment.'
-            : 'Click the page to add a styled text box. Drag its handle to move it.'}
+            : picking
+              ? 'Click existing text to auto-place a matched Cover box over it.'
+              : 'Click the page to add a styled text box. Drag its handle to move it.'}
         </span>
         <span className="text-editor-toolbar__count">{currentDrafts.length} on this page</span>
       </div>
@@ -791,11 +1132,23 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
           </>
         ) : (
           <>
-            <strong>Overlay</strong> draws on top of the page. Enable <strong>Cover</strong> to hide
-            the old text beneath your box. The original upload is never overwritten.
+            <strong>Overlay</strong> draws on top of the page. Enable <strong>Cover</strong> and
+            match the <strong>Cover bg</strong> color (e.g., Cream for certificates) to hide old
+            text beneath your box. The original upload is never overwritten.
           </>
         )}
       </p>
+
+      {status === 'idle' && message && (
+        <div className="organizer-feedback organizer-feedback--info" role="status" aria-live="polite">
+          <div className="organizer-feedback__body">
+            <span>{message}</span>
+          </div>
+          <button type="button" className="link-btn" onClick={clearFeedback}>
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {status === 'saving' && (
         <div className="organizer-feedback organizer-feedback--info" role="status" aria-live="polite">
@@ -831,7 +1184,18 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
             <strong>Save failed ({errorCode})</strong>
             <span>{message}</span>
           </div>
-          {cancelButton}
+          <div className="organizer-feedback__actions">
+            {showOverlayFallback && (
+              <button
+                type="button"
+                className="btn-primary btn-sm"
+                onClick={() => handleModeChange('overlay', { preserveDrafts: true })}
+              >
+                Switch to Overlay (Cover)
+              </button>
+            )}
+            {cancelButton}
+          </div>
         </div>
       )}
 
@@ -857,11 +1221,36 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
         >
           <div
             ref={layerRef}
-            className={`text-edit-layer ${mode === 'inplace' && picking ? 'text-edit-layer--pick' : ''}`}
+            className={`text-edit-layer ${picking ? 'text-edit-layer--pick' : ''}`}
             onClick={handleLayerClick}
             role="presentation"
             aria-hidden="true"
           />
+          {mode === 'overlay' &&
+            currentDrafts.map((draft) => (
+              <div
+                key={`anchor-${draft.id}`}
+                className="text-edit-anchor"
+                style={{
+                  left: `${(draft.x / pageSize.width) * 100}%`,
+                  top: `${((pageSize.height - draft.y) / pageSize.height) * 100}%`,
+                  width: `${Math.min(100, (draft.max_width / pageSize.width) * 100)}%`,
+                  backgroundColor: draft.cover ? draft.cover_color : 'transparent',
+                }}
+                aria-hidden="true"
+              >
+                <span
+                  style={{
+                    color: draft.color,
+                    fontSize: `${Math.max(8, draft.font_size * displayScale)}px`,
+                    fontWeight: draft.bold ? 700 : 400,
+                    fontStyle: draft.italic ? 'italic' : 'normal',
+                  }}
+                >
+                  {draft.text || ' '}
+                </span>
+              </div>
+            ))}
           {currentDrafts.map((draft, index) => (
             <TextEditBox
               key={draft.id}
@@ -873,8 +1262,11 @@ export function TextEditor({ documentId, title, onBack }: TextEditorProps) {
               displayScale={displayScale}
               busy={busy}
               canDrag={mode === 'overlay'}
+              matchCount={countMatchesForDraft(draft)}
+              customFontDetected={Boolean(unsupportedFontPages[pageNumber])}
               onSelect={() => setSelectedId(draft.id)}
               onChange={(patch) => updateDraft(draft.id, patch)}
+              onDuplicate={() => handleDuplicateDraft(draft.id)}
               onRemove={() => handleRemoveDraft(draft.id)}
               onDragStart={handleDragStart}
               onDragMove={handleDragMove}

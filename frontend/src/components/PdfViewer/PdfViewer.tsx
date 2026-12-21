@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { usePdfDocument } from '../../hooks/usePdfDocument';
+import { ApiError, getDocumentContent } from '../../services/api';
 import { AlertCircleIcon } from '../Icons';
 import { PdfCanvasPage } from './PdfCanvasPage';
 import { PdfToolbar } from './PdfToolbar';
@@ -101,6 +102,27 @@ export function PdfViewer({ documentId, title, onBack }: PdfViewerProps) {
   const displayTitle = title || `Document ${documentId.slice(0, 8)}`;
   const activeError = error || renderError;
 
+  const handleDownload = useCallback(async () => {
+    try {
+      const buffer = await getDocumentContent(documentId);
+      const blob = new Blob([buffer], { type: 'application/pdf' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = displayTitle.toLowerCase().endsWith('.pdf')
+        ? displayTitle
+        : `${displayTitle}.pdf`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      setRenderError(
+        err instanceof ApiError ? err.message : 'Unable to download this PDF right now.',
+      );
+    }
+  }, [displayTitle, documentId]);
+
   return (
     <section className="pdf-viewer" aria-label={`PDF viewer for ${displayTitle}`}>
       <PdfToolbar
@@ -117,6 +139,7 @@ export function PdfViewer({ documentId, title, onBack }: PdfViewerProps) {
         onZoomIn={handleZoomIn}
         onZoomOut={handleZoomOut}
         onToggleFitWidth={handleToggleFitWidth}
+        onDownload={() => void handleDownload()}
       />
 
       <div className="pdf-viewer__notice">

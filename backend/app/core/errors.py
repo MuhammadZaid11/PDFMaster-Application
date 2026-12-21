@@ -21,11 +21,14 @@ class AppError(Exception):
         code: str,
         message: str,
         status_code: int = status.HTTP_400_BAD_REQUEST,
+        *,
+        active_job_id: str | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.status_code = status_code
+        self.active_job_id = active_job_id
 
 
 def _build_error_response(
@@ -34,6 +37,7 @@ def _build_error_response(
     code: str,
     message: str,
     status_code: int,
+    active_job_id: str | None = None,
 ) -> JSONResponse:
     request_id = getattr(request.state, "request_id", None)
     payload = ErrorEnvelope(
@@ -41,6 +45,7 @@ def _build_error_response(
             code=code,
             message=message,
             request_id=request_id,
+            active_job_id=active_job_id,
         )
     )
     return JSONResponse(status_code=status_code, content=payload.model_dump())
@@ -56,6 +61,7 @@ def register_exception_handlers(app: FastAPI) -> None:
             code=exc.code,
             message=exc.message,
             status_code=exc.status_code,
+            active_job_id=exc.active_job_id,
         )
 
     @app.exception_handler(StarletteHTTPException)

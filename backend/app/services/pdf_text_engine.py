@@ -132,6 +132,15 @@ def validate_text_operations(operations: Any, *, page_count: int) -> list[dict[s
         if not 20 <= max_width <= 2000:
             raise TextEditError("INVALID_TEXT_WIDTH", "Text width must be between 20 and 2000.")
 
+        cover_color = raw.get("cover_color")
+        if cover_color is None:
+            cover_color = "#FFFFFF"
+        if not isinstance(cover_color, str) or not _HEX_COLOR_RE.fullmatch(cover_color):
+            raise TextEditError(
+                "INVALID_COVER_COLOR",
+                f"Text edit {index} has an invalid cover background color.",
+            )
+
         validated.append(
             {
                 "page": page,
@@ -146,6 +155,7 @@ def validate_text_operations(operations: Any, *, page_count: int) -> list[dict[s
                 "align": align,
                 "max_width": max_width,
                 "cover": True if raw.get("cover") is None else bool(raw["cover"]),
+                "cover_color": cover_color,
             }
         )
 
@@ -195,7 +205,7 @@ def apply_text_operations(
         if op["cover"]:
             cover_width = min(op["max_width"] + 6, width - op["x"] + 2)
             cover_height = min(text_height + 6, height - op["y"] + 2)
-            overlay.setFillColorRGB(1, 1, 1)
+            overlay.setFillColor(HexColor(op.get("cover_color") or "#FFFFFF"))
             overlay.rect(op["x"] - 2, op["y"] - 2, cover_width, cover_height, fill=1, stroke=0)
             covered += 1
 

@@ -225,9 +225,18 @@ def apply_inplace_operations(
             page = writer.pages[page_number - 1]
             replaced += _rewrite_page(page, writer, pending)
 
-        for edits in pending_by_page.values():
+        for page_number, edits in pending_by_page.items():
+            page = writer.pages[page_number - 1]
             for edit in edits:
                 if not edit.done and not (edit.spec["replace_all"] and edit.seen > 0):
+                    if _page_has_only_unsupported_fonts(page):
+                        raise TextEditError(
+                            "UNSUPPORTED_TEXT_FONT",
+                            (
+                                f"This page uses custom or embedded fonts that cannot be rewritten "
+                                f"in place. Switch to Overlay with Cover to replace {edit.spec['find']!r}."
+                            ),
+                        )
                     raise TextEditError(
                         "TEXT_NOT_FOUND",
                         f"Source text {edit.spec['find']!r} was not found as editable text.",
@@ -624,6 +633,26 @@ def _ensure_font_resource(page: Any, writer: PdfWriter, base_font: str) -> NameO
     )
     fonts[NameObject(name)] = writer._add_object(font)
     return NameObject(name)
+
+
+def _page_has_only_unsupported_fonts(page: Any) -> bool:
+    """Return True when a page declares fonts, none of which are safe built-in Type1 fonts."""
+    resources = page.get("/Resources")
+    if resources is None:
+        return False
+    fonts = resources.get_object().get("/Font")
+    if fonts is None:
+        return False
+    font_dict = fonts.get_object()
+    if not font_dict:
+        return False
+    for font_name in font_dict:
+        try:
+            _original_base_font(page, NameObject(str(font_name)))
+            return False
+        except TextEditError:
+            continue
+    return True
 
 
 def _original_base_font(page: Any, resource_name: NameObject | None) -> str:

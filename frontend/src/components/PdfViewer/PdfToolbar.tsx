@@ -3,6 +3,7 @@ import {
   ArrowLeftIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
+  DownloadIcon,
   FitWidthIcon,
   ZoomInIcon,
   ZoomOutIcon,
@@ -22,6 +23,7 @@ interface PdfToolbarProps {
   onZoomIn: () => void;
   onZoomOut: () => void;
   onToggleFitWidth: () => void;
+  onDownload?: () => void;
 }
 
 export function PdfToolbar({
@@ -38,6 +40,7 @@ export function PdfToolbar({
   onZoomIn,
   onZoomOut,
   onToggleFitWidth,
+  onDownload,
 }: PdfToolbarProps) {
   const [pageInput, setPageInput] = useState(String(pageNumber));
 
@@ -149,6 +152,19 @@ export function PdfToolbar({
           <FitWidthIcon width={15} height={15} />
           Fit Width
         </button>
+
+        {onDownload && (
+          <button
+            type="button"
+            className="btn-secondary btn-sm btn-with-icon"
+            onClick={onDownload}
+            disabled={disabled}
+            title="Download latest PDF version"
+          >
+            <DownloadIcon width={15} height={15} />
+            Download
+          </button>
+        )}
       </div>
     </div>
   );

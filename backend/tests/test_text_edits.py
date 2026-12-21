@@ -198,3 +198,67 @@ def test_page_op_and_text_edit_share_active_job_lock(tmp_path: Path) -> None:
     assert first.status_code == 202
     assert second.status_code == 409
     assert second.json()["error"]["code"] == "ACTIVE_JOB_EXISTS"
+
+
+def test_text_edit_supports_custom_cover_color_and_rejects_invalid_color(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    service, _ = _eager_service(settings)
+    client = _client(settings, service)
+    document_id = _upload(client, _make_pdf())
+
+    invalid = client.post(
+        f"/api/v1/documents/{document_id}/text-edit",
+        json={
+            "mode": "overlay",
+            "operations": [
+                {
+                    "page": 1,
+                    "x": 20,
+                    "y": 40,
+                    "text": "Bad cover",
+                    "cover": True,
+                    "cover_color": "cream",
+                }
+            ],
+        },
+    )
+    assert invalid.status_code == 422
+    assert invalid.json()["error"]["code"] == "INVALID_COVER_COLOR"
+
+    valid = client.post(
+        f"/api/v1/documents/{document_id}/text-edit",
+        json={
+            "mode": "overlay",
+            "operations": [
+                {
+                    "page": 1,
+                    "x": 20,
+                    "y": 40,
+                    "text": "Cream background",
+                    "cover": True,
+                    "cover_color": "#FAF8F2",
+                }
+            ],
+        },
+    )
+    assert valid.status_code == 202, valid.text
+    job = client.get(f"/api/v1/jobs/{valid.json()['job_id']}").json()
+    assert job["status"] == "succeeded"
+    assert job["result"]["covered_regions"] == 1
+    assert job["result"]["mode"] == "overlay"
+
+
+def test_unknown_text_edit_mode_is_rejected(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    service, _ = _eager_service(settings)
+    client = _client(settings, service)
+    document_id = _upload(client, _make_pdf())
+
+    response = client.post(
+        f"/api/v1/documents/{document_id}/text-edit",
+        json={
+            "mode": "invalid_mode",
+            "operations": [{"page": 1, "x": 10, "y": 10, "text": "Nope"}],
+        },
+    )
+    assert response.status_code == 422
